@@ -183,7 +183,7 @@ test "km_default has unique chords and km_build applies overrides, unbinds, and 
         BtKeybind { chord: "bad+chord+", action: "text:ignored" },
     ]
     let built: BtKeymap = km_build(mac, overrides.view_of())
-    assert built.bindings.len() == 49
+    assert built.bindings.len() == 51
     kmt_assert_unique_chords(built.bindings.view_of())
     assert built.send_texts.len() == 1u64
     assert built.send_texts[0u64] == "ls -la\n"
