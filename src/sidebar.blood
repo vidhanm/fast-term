@@ -1,0 +1,17 @@
+/// The project and agent sidebar, and the sheet that names a new agent (`sb_`).
+namespace fast_term
+
+/// Width the sidebar takes from the terminal area. Zero when it is closed or the window is the quick terminal.
+priv fn sb_width(_m: BtWinModel) -> f32 { 0.0 }
+
+/// Draws the sidebar. The parent row gives it `sb_width(m)` by the full height under the bar.
+priv fn sb_draw(_m: BtWinModel, _pal: ChPalette, mut _v: ui.View<BtMsg>) {}
+
+priv fn sb_draw_new_agent(
+    _m: BtWinModel,
+    _pal: ChPalette,
+    _project_id: u64,
+    _name: str,
+    _worktree: bool,
+    mut _v: ui.View<BtMsg>,
+) {}

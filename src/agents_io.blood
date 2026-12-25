@@ -1,0 +1,30 @@
+/// Files behind the agent board (`agio_`): saved board, hook settings and per-agent status words.
+namespace fast_term
+
+/// `$FAST_TERM_HOME`, else `~/.fast-term`. Holds `board.json`, `hooks.json`, `status/` and `worktrees/`.
+priv fn agio_home() -> Option<str> needs { std.sys.Env } { .None }
+
+priv fn agio_worktree_root(home: str) -> str { std.path.join(home, "worktrees") }
+
+priv fn agio_hooks_path(home: str) -> str { std.path.join(home, "hooks.json") }
+
+priv fn agio_status_path(home: str, agent_id: u64) -> str { std.path.join(home, "status/$agent_id") }
+
+/// Creates the folders and writes `hooks.json`.
+priv fn agio_prepare(_home: str) -> bool needs { std.sys.Fs } { false }
+
+/// A missing file is an empty board. A damaged file is kept as `board.json.bad`.
+priv fn agio_load(_home: str) -> AgBoard needs { std.sys.Fs } { AgBoard {} }
+
+/// Writes a temporary file and renames it over `board.json`.
+priv fn agio_save(_home: str, _b: AgBoard) -> bool needs { std.sys.Fs } { false }
+
+priv fn agio_read_status(_home: str, _agent_id: u64) -> Option<AgActivity> needs { std.sys.Fs } { .None }
+
+priv fn agio_clear_status(_home: str, _agent_id: u64) needs { std.sys.Fs } {}
+
+/// True for a repository root or a linked worktree: `.git` exists as a folder or a file.
+priv fn agio_is_git(_path: str) -> bool needs { std.sys.Fs } { false }
+
+/// A random version 4 UUID.
+priv fn agio_new_session_id() -> str needs { std.sys.Random } { "" }

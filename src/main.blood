@@ -4746,6 +4746,7 @@ priv fn bt_handle_msg(
             }
             if kind_opt is .Some(kind) {
                 match kind {
+                    .RemoveAgent(_) => {}
                     .ClosePane(raw) => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                             if bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) is .Some(pid) {
@@ -4788,6 +4789,8 @@ priv fn bt_handle_msg(
                 }
             }
         }
+        .ToggleSidebar | .AddProject | .ToggleProject(_) | .RemoveProject(_) | .NewAgent(_)
+        | .ToggleNewAgentWorktree | .StartNewAgent | .OpenAgent(_) | .StopAgent(_) | .RemoveAgent(_) => {}
         .ConfirmCancel => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
@@ -4799,7 +4802,7 @@ priv fn bt_handle_msg(
                         .ClipboardWrite => {
                             app.wins[wi].pending_clipboard = ""
                         }
-                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp => {}
+                        .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .RemoveAgent(_) => {}
                     }
                 }
                 app.wins[wi].model.dirty = true

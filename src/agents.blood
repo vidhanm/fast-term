@@ -1,0 +1,147 @@
+/// Pure model of the projects and Claude agents that the sidebar shows (`ag_`).
+/// One agent is one tab. The host owns the `AgBoard`; windows hold a clone for drawing.
+namespace fast_term
+
+/// What Claude does now, as its hooks report it.
+@derive(Copy, Eq, Show)
+priv enum AgActivity {
+    Idle,
+    Working,
+    Waiting,
+    Done,
+}
+
+/// The process behind an agent. `mux_id` names its PTY and is unique in the app.
+@derive(Copy, Eq, Show)
+priv enum AgRun {
+    Stopped,
+    Running { mux_id: u64, activity: AgActivity },
+    Failed { mux_id: u64 },
+    Removing { mux_id: u64 },
+}
+
+/// Where an agent works. A worktree is owned by fast-term and can be removed with the agent.
+@derive(Eq, Show)
+priv enum AgPlace {
+    ProjectFolder,
+    Worktree { dir: str, branch: str },
+}
+
+@derive(Eq, Show)
+priv struct AgProject {
+    priv id: u64,
+    priv name: str,
+    priv path: str,
+    priv is_git: bool,
+    priv collapsed: bool = false,
+}
+
+@derive(Eq, Show)
+priv struct AgAgent {
+    priv id: u64,
+    priv project_id: u64,
+    priv name: str,
+    priv place: AgPlace,
+    /// Claude session UUID, so a stopped agent resumes its own conversation.
+    priv session_id: str,
+    /// False until the first launch, which creates the worktree and the session.
+    priv launched: bool = false,
+    priv run: AgRun = .Stopped,
+    /// `Done` or `Waiting` arrived while the agent's tab was not in front.
+    priv unseen: bool = false,
+}
+
+@derive(Eq, Show)
+priv struct AgBoard {
+    priv projects: Vec<AgProject> = [],
+    priv agents: Vec<AgAgent> = [],
+    priv next_id: u64 = 1,
+}
+
+/// Everything that can happen to an agent. `ag_apply` is the only place that changes `AgAgent.run`.
+@derive(Copy, Eq, Show)
+priv enum AgEvent {
+    Started { mux_id: u64 },
+    Reported(AgActivity),
+    Seen,
+    Exited { ok: bool },
+    RemoveStarted { mux_id: u64 },
+    /// The user closed the tab, or the app quit.
+    Closed,
+}
+
+/// What the host must do after an event.
+@derive(Copy, Eq, Show)
+priv enum AgEffect {
+    None,
+    /// Post a system notification when the agent is not in front.
+    Notify(AgActivity),
+    /// The worktree is gone and the agent left the board.
+    Removed,
+}
+
+/// A command for a new tab: `cmd` runs through the login shell in `cwd`.
+@derive(Eq, Show)
+priv struct AgLaunch {
+    priv cwd: str,
+    priv cmd: str,
+}
+
+priv fn ag_find_project(b: AgBoard, project_id: u64) -> Option<u64> {
+    for i in 0..b.projects.len() {
+        if b.projects[i].id == project_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ag_find_agent(b: AgBoard, agent_id: u64) -> Option<u64> {
+    for i in 0..b.agents.len() {
+        if b.agents[i].id == agent_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Returns the id of the agent whose current process is `mux_id`.
+priv fn ag_find_by_mux(_b: AgBoard, _mux_id: u64) -> Option<u64> { .None }
+
+/// Adds the folder, or returns the id of the project that already has this path.
+priv fn ag_add_project(mut _b: AgBoard, _path: str, _is_git: bool) -> u64 { 0 }
+
+/// Removes a project that has no agents. Never touches the disk.
+priv fn ag_remove_project(mut _b: AgBoard, _project_id: u64) -> bool { false }
+
+/// Adds a stopped agent. An empty name becomes `agent-N`. A worktree goes under `worktree_root`.
+priv fn ag_add_agent(
+    mut _b: AgBoard,
+    _project_id: u64,
+    _name: str,
+    _worktree: bool,
+    _session_id: str,
+    _worktree_root: str,
+) -> Option<u64> { .None }
+
+/// Applies one event to one agent. An event that makes no sense in the current state changes nothing.
+priv fn ag_apply(mut _b: AgBoard, _agent_id: u64, _ev: AgEvent) -> AgEffect { .None }
+
+/// Forgets an agent without a worktree to delete. Refuses a running agent.
+priv fn ag_forget_agent(mut _b: AgBoard, _agent_id: u64) -> bool { false }
+
+/// The command that starts or resumes an agent. The first launch creates the worktree in the tab itself.
+priv fn ag_launch(_b: AgBoard, _agent_id: u64, _hooks_path: str, _status_path: str) -> Option<AgLaunch> { .None }
+
+/// The command that removes the agent's worktree. Git refuses if the worktree has changes.
+priv fn ag_remove_launch(_b: AgBoard, _agent_id: u64) -> Option<AgLaunch> { .None }
+
+/// The next agent that waits, else the next unseen finished one, after `after` in board order (wraps).
+priv fn ag_next_attention(_b: AgBoard, _after: Option<u64>) -> Option<u64> { .None }
+
+/// Parses the word that a hook wrote. Empty or partial text is `.None`.
+priv fn ag_parse_activity(_word: str) -> Option<AgActivity> { .None }
+
+/// The Claude settings JSON whose hooks write the activity word to `$FAST_TERM_STATUS`.
+priv fn ag_hooks_json() -> str { "{}" }
+
+priv fn ag_encode(_b: AgBoard) -> str { "" }
+
+/// Decodes a saved board. Every agent comes back stopped, because its process ended with the app.
+priv fn ag_decode(_text: str) -> Option<AgBoard> { .None }

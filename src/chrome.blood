@@ -86,6 +86,8 @@ priv enum BtConfirmKind {
     QuitApp,
     ImportGhostty,
     ClipboardWrite,
+    /// Deletes the agent's worktree folder; its branch stays.
+    RemoveAgent(u64),
 }
 
 @derive(Eq, Show)
@@ -94,6 +96,8 @@ priv enum BtOverlay {
     Palette { query: str, selected: u64 },
     Settings { tab: BtSettingsTab },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str },
+    /// Names a new agent for `project_id`. `worktree` is false when the project is not a Git repository.
+    NewAgent { project_id: u64, name: str, worktree: bool },
 }
 
 @derive(Copy, Eq, Show)
@@ -132,6 +136,18 @@ priv enum BtMsg {
     PalettePick(u64),
     ConfirmAccept,
     ConfirmCancel,
+    ToggleSidebar,
+    AddProject,
+    ToggleProject(u64),
+    RemoveProject(u64),
+    /// Opens the `NewAgent` sheet for a project id.
+    NewAgent(u64),
+    ToggleNewAgentWorktree,
+    StartNewAgent,
+    /// Brings an agent's tab to the front, and resumes the agent if it is stopped.
+    OpenAgent(u64),
+    StopAgent(u64),
+    RemoveAgent(u64),
 }
 
 /// Active `OSC 9;4` progress bar state retained per pane.
@@ -184,6 +200,8 @@ priv struct BtWinModel {
     dirty: bool,
     pending_msgs: Vec<BtMsg>,
     config_is_default: bool = true,
+    board: AgBoard = AgBoard {},
+    sidebar_open: bool = true,
 }
 
 /// Compact theme snapshot carried across chrome draw helpers.
@@ -2606,6 +2624,7 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
     let clean = ch_sanitize_title_bounded(title, 512u64)
     match kind {
         .ImportGhostty => "",
+        .RemoveAgent(_) => "This deletes the worktree folder. The branch and its commits stay in the repository.",
         .ClipboardWrite => {
             if clean.is_empty() { return "A terminal program wants to copy text to your clipboard." }
             let preview = ch_truncate_utf8(clean, 96u64)
@@ -2658,11 +2677,13 @@ priv fn bt_draw_confirm(
         .QuitApp => "Quit Blood Terminal?",
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
+        .RemoveAgent(_) => "Remove agent?",
     }
     let action: str = match kind {
         .QuitApp => "Quit",
         .ImportGhostty => "Replace",
         .ClipboardWrite => "Allow",
+        .RemoveAgent(_) => "Remove",
         .ClosePane(_) | .CloseTab(_) | .CloseWindow => "Close",
     }
     let (symbol, tone): (str, ChTone) = match kind {
@@ -2755,6 +2776,7 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             .None => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
             .Settings { tab } => bt_draw_settings(m, pal, tab, mut v),
+            .NewAgent { project_id, name, worktree } => sb_draw_new_agent(m, pal, project_id, name, worktree, mut v),
             .Confirm { kind, running_count, title } => {
                 bt_draw_confirm(m, pal, kind, running_count, title, mut v)
             }
