@@ -198,7 +198,7 @@ test "inspector captures live terminal state, sanitizes metadata and reads prima
     assert snap.cursor_shape == "Block"
     assert snap.cursor_visible
     assert !snap.cursor_blink
-    assert snap.title == "fast-term dev"
+    assert snap.title == "bterm dev"
     assert snap.cwd == "/tmp/work"
     assert snap.shell == "/bin/zsh"
     assert snap.theme_name == "Ghostty Dark"

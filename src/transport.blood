@@ -607,8 +607,11 @@ priv fn dm_open_transport_in(
             let shell: str = dm_resolve_local_shell(is_win)
             let shell_cmd: std.sys.Command = dm_local_shell_command(shell, command, is_win)
             let (extra_env, bash_rc) = bt_prepare_shell_env(shell, command, enable_shell_integration, login_shell)
-            if command.is_empty() && !is_win {
-                let kind: Option<ui.terminal.ShellKind> = bt_detect_shell_kind(shell)
+            let kind: Option<ui.terminal.ShellKind> = bt_detect_shell_kind(shell)
+            if !command.is_empty() && !is_win && login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
+                // Finder starts apps with a minimal PATH. `.zshrc` often adds the folder that has `claude`.
+                shell_cmd.args = ["-l", "-i", "-c", command.clone()]
+            } else if command.is_empty() && !is_win {
                 if bash_rc is .Some(rc_path) {
                     shell_cmd.args = ["--rcfile", rc_path, "-i"]
                 } else if login_shell && ((kind is .Some(.Zsh)) || (kind is .Some(.Bash)) || (kind is .Some(.Fish))) {
