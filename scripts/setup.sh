@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Get the pinned Blood toolchain into .toolchain/ in this repository.
-# Nothing outside the repository changes: no ~/.blood, no PATH, no shell files.
+# Get the pinned Blood toolchain into .toolchain/ in this repository, and the packages in package.lock
+# into Blood's cache (~/.cache/blood). ~/.blood, PATH and your shell files do not change.
 #
 # Usage: scripts/setup.sh [ARCHIVE]
 #   ARCHIVE   use this downloaded archive (also: BLOOD_ARCHIVE). The checksum is still checked.
@@ -19,9 +19,12 @@ die() { printf 'setup.sh: %s\n' "$*" >&2; exit 1; }
 
 [[ "$(uname -sm)" == "Darwin arm64" ]] || die "fast-term builds only on macOS arm64"
 
+fetch_packages() { BLOOD="$DEST/blood" "$ROOT/scripts/blood.sh" pkg fetch; }
+
 # The folder appears by rename after the checksum passes, so its presence means a complete install.
 if [[ -x "$DEST/blood" && -s "$DEST/std-store/sysroot.k2" ]]; then
   echo "Blood $VERSION is ready: $DEST"
+  fetch_packages
   exit 0
 fi
 
@@ -47,3 +50,4 @@ if [[ -e "$DEST" ]]; then
 fi
 mv "$TMP/install" "$DEST"
 echo "Installed Blood $VERSION: $DEST"
+fetch_packages
