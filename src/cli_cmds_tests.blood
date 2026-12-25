@@ -106,7 +106,7 @@ test "bt_parse_cli_cmd accepts exact plus subcommands and rejects invalid spelli
 test "bt_fmt_cli_version includes VERSION_TRIPLE and ends with a newline" {
     let out: str = bt_fmt_cli_version()
     assert out.contains(VERSION_TRIPLE)
-    assert out == "Blood Terminal (fast-term) ${VERSION_TRIPLE}\n"
+    assert out == "fast-term ${VERSION_TRIPLE}\n"
     assert out.ends_with("\n")
 }
 

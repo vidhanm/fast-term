@@ -2475,7 +2475,6 @@ priv fn ch_config_action(
 
 /// The app icon in miniature: a red drop beside a cursor bar on an obsidian tile.
 priv fn draw_brand_mark(mut v: ui.View<BtMsg>) {
-    let signal = ui.Color.from_rgb(0xF0525F, 1.0)
     v.stack("mark", ui.Box {
         w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 },
         style: v.style(ui.Style {
@@ -2487,20 +2486,13 @@ priv fn draw_brand_mark(mut v: ui.View<BtMsg>) {
         }),
     }) { mut v =>
         v.decorative()
-        v.row("drop", ui.Box {
-            w: .Fill, h: .Fill, align: .Center, justify: .Center,
-            pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 },
-        }) { mut v =>
-            ch_symbol(mut v, "drop.fill", 22.0, 17.0, signal)
-        }
-        v.row("cursor", ui.Box {
-            w: .Fill, h: .Fill, align: .End, justify: .End,
-            pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 9.5 },
-        }) { mut v =>
-            v.rect("bar", ui.Box {
-                w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 1.5 },
-                style: v.style(ui.Style { bg: .Some(signal), corners: .Capsule }),
-            })
+        v.row("symbols", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 3.0 }) { mut v =>
+            ch_symbol(mut v, "chevron.right", 13.0, 15.0, ui.Color.from_rgb(0xF2F3F5, 1.0))
+            v.col("dots", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                ch_dot(mut v, "working", 4.5, ui.Color.from_rgb(0x4C9BFF, 1.0))
+                ch_dot(mut v, "waiting", 4.5, ui.Color.from_rgb(0xFFB020, 1.0))
+                ch_dot(mut v, "done", 4.5, ui.Color.from_rgb(0x3ED37D, 1.0))
+            }
         }
     }
 }
@@ -2534,7 +2526,7 @@ priv fn ch_settings_sidebar(
                 draw_brand_mark(mut v)
                 if !compact {
                     v.col("product", ui.Box.col(5.0)) { mut v =>
-                        v.text("name", "Blood Terminal", ch_text_style(mut v, ch_ink(pal), 13.5, ui.FACE_SEMIBOLD))
+                        v.text("name", "fast-term", ch_text_style(mut v, ch_ink(pal), 13.5, ui.FACE_SEMIBOLD))
                         v.text("version", VERSION_TRIPLE, ch_text_style(mut v, ch_muted(pal), 11.0, ui.FACE_REGULAR))
                     }
                 }
@@ -2709,7 +2701,7 @@ priv fn bt_draw_confirm(
         .ClosePane(_) => "Close pane?",
         .CloseTab(_) => "Close tab?",
         .CloseWindow => "Close window?",
-        .QuitApp => "Quit Blood Terminal?",
+        .QuitApp => "Quit fast-term?",
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
         .RemoveAgent(_) => "Remove agent?",
