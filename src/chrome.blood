@@ -2691,6 +2691,7 @@ priv fn bt_draw_confirm(
         .ClosePane(_) | .CloseTab(_) | .CloseWindow => ("exclamationmark.triangle.fill", ChTone.Warning),
         .ImportGhostty => ("arrow.down.doc.fill", ChTone.Info),
         .ClipboardWrite => ("doc.on.clipboard", ChTone.Info),
+        .RemoveAgent(_) => ("trash", ChTone.Warning),
     }
     let detail = ch_confirm_detail(kind, running_count, title)
     let card_w = ch_clamp_dim(m.win_w, 360.0)
