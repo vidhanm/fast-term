@@ -1,0 +1,6 @@
+.blood/
+/build/
+/dist/
+.DS_Store
+.audit/
+todo.md
