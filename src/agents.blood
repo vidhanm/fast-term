@@ -22,6 +22,31 @@ priv enum AgActivity {
     Done,
 }
 
+/// The command line agent that a tab runs.
+@derive(Copy, Eq, Show)
+priv enum AgTool {
+    Claude,
+    Codex,
+}
+
+/// One more sign-in for a tool. Its folder is `accounts/<id>` in the state folder, and the tool
+/// gets it as `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Id 0 is not stored: it means the tool's usual sign-in.
+@derive(Eq, Show)
+priv struct AgAccount {
+    priv id: u64,
+    priv tool: AgTool,
+    priv name: str,
+}
+
+/// The choices of the new-agent sheet, without the typed name.
+@derive(Copy, Eq, Show)
+priv struct AgDraft {
+    priv project_id: u64,
+    priv worktree: bool,
+    priv tool: AgTool = .Claude,
+    priv account_id: u64 = 0,
+}
+
 /// The process behind an agent. `mux_id` names its PTY and is unique in the app.
 @derive(Copy, Eq, Show)
 priv enum AgRun {
@@ -60,12 +85,15 @@ priv struct AgAgent {
     priv run: AgRun = .Stopped,
     /// `Done` or `Waiting` arrived while the agent's tab was not in front.
     priv unseen: bool = false,
+    priv tool: AgTool = .Claude,
+    priv account_id: u64 = 0,
 }
 
 @derive(Eq, Show)
 priv struct AgBoard {
     priv projects: Vec<AgProject> = [],
     priv agents: Vec<AgAgent> = [],
+    priv accounts: Vec<AgAccount> = [],
     priv next_id: u64 = 1,
 }
 
@@ -209,14 +237,18 @@ priv fn ag_free_slug(b: AgBoard, project_id: u64, name: str) -> str {
 /// Adds a stopped agent. An empty name becomes `agent-N`. A worktree goes under `worktree_root`.
 priv fn ag_add_agent(
     mut b: AgBoard,
-    project_id: u64,
+    draft: AgDraft,
     name: str,
-    worktree: bool,
     session_id: str,
     worktree_root: str,
 ) -> Option<u64> {
+    let AgDraft { project_id, worktree, tool, account_id } = draft
     let .Some(pi) = ag_find_project(b, project_id) else { return .None }
     if worktree && !b.projects[pi].is_git { return .None }
+    if account_id != 0 {
+        let .Some(ai) = ag_find_account(b, account_id) else { return .None }
+        if b.accounts[ai].tool != tool { return .None }
+    }
     let trimmed: str = name.trim()
     let full: str = if trimmed.is_empty() { ag_free_name(b, project_id) } else { trimmed }
     let place: AgPlace = if worktree {
@@ -228,7 +260,7 @@ priv fn ag_add_agent(
         .ProjectFolder
     }
     let id: u64 = ag_take_id(mut b)
-    b.agents.push(AgAgent { id: id, project_id: project_id, name: full, place: place, session_id: session_id.clone() })
+    b.agents.push(AgAgent { id: id, project_id: project_id, name: full, place: place, session_id: session_id.clone(), tool, account_id })
     .Some(id)
 }
 
@@ -303,7 +335,7 @@ priv fn ag_quote(s: str) -> str {
 
 /// The command that starts or resumes an agent. The first launch creates the worktree in the tab itself.
 /// The shell looks at the disk, not at `launched`: a first launch can fail before the worktree or the session exists.
-priv fn ag_launch(b: AgBoard, agent_id: u64, hooks_path: str, status_path: str) -> Option<AgLaunch> {
+priv fn ag_launch(b: AgBoard, agent_id: u64, hooks_path: str, status_path: str, accounts_root: str) -> Option<AgLaunch> {
     let .Some(i) = ag_find_agent(b, agent_id) else { return .None }
     if ag_is_live(b.agents[i].run) { return .None }
     let .Some(pi) = ag_find_project(b, b.agents[i].project_id) else { return .None }
@@ -495,3 +527,25 @@ priv fn ag_decode(text: str) -> Option<AgBoard> {
     b.next_id = std.num.max(b.next_id, top + 1)
     .Some(b)
 }
+
+priv fn ag_find_account(b: AgBoard, account_id: u64) -> Option<u64> {
+    for i in 0..b.accounts.len() {
+        if b.accounts[i].id == account_id { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds an account. An empty name becomes `Claude 2`, `Codex 2` and so on.
+priv fn ag_add_account(mut _b: AgBoard, _tool: AgTool, _name: str) -> u64 { 0 }
+
+/// Removes an account that no agent uses. Never touches the disk.
+priv fn ag_remove_account(mut _b: AgBoard, _account_id: u64) -> bool { false }
+
+/// Gives a stopped or failed agent another account of the same tool. Its conversation stays.
+priv fn ag_set_account(mut _b: AgBoard, _agent_id: u64, _account_id: u64) -> bool { false }
+
+/// The command that prepares the account's folder and signs in, in a tab.
+priv fn ag_sign_in_launch(_b: AgBoard, _account_id: u64, _accounts_root: str) -> Option<AgLaunch> { .None }
+
+/// The command that signs out and deletes the account's folder. Shared history is only linked, so it stays.
+priv fn ag_sign_out_launch(_b: AgBoard, _account_id: u64, _accounts_root: str) -> Option<AgLaunch> { .None }

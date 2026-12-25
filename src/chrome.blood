@@ -61,7 +61,8 @@ priv const SHEET_RADIUS_PT: f32 = 24.0
 priv const UNBLURRED_FILL_ALPHA: f32 = 0.98
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
 
-priv const CH_SETTINGS_TABS: [BtSettingsTab; 5] = [
+priv const CH_SETTINGS_TABS: [BtSettingsTab; 6] = [
+    BtSettingsTab.Accounts,
     BtSettingsTab.Appearance,
     BtSettingsTab.Typography,
     BtSettingsTab.Terminal,
@@ -71,6 +72,7 @@ priv const CH_SETTINGS_TABS: [BtSettingsTab; 5] = [
 
 @derive(Copy, Eq, Show)
 priv enum BtSettingsTab {
+    Accounts,
     Appearance,
     Typography,
     Terminal,
@@ -88,6 +90,8 @@ priv enum BtConfirmKind {
     ClipboardWrite,
     /// Deletes the agent's worktree folder; its branch stays.
     RemoveAgent(u64),
+    /// Signs the account out and deletes its folder.
+    RemoveAccount(u64),
 }
 
 @derive(Eq, Show)
@@ -96,8 +100,12 @@ priv enum BtOverlay {
     Palette { query: str, selected: u64 },
     Settings { tab: BtSettingsTab },
     Confirm { kind: BtConfirmKind, running_count: u64, title: str },
-    /// Names a new agent for `project_id`. `worktree` is false when the project is not a Git repository.
-    NewAgent { project_id: u64, name: str, worktree: bool },
+    /// Names a new agent. `draft.worktree` is false when the project is not a Git repository.
+    NewAgent { draft: AgDraft, name: str },
+    /// Names a new account for `tool`.
+    NewAccount { tool: AgTool, name: str },
+    /// Picks another account for an agent.
+    AgentAccount { agent_id: u64 },
 }
 
 @derive(Copy, Eq, Show)
@@ -148,6 +156,16 @@ priv enum BtMsg {
     OpenAgent(u64),
     StopAgent(u64),
     RemoveAgent(u64),
+    SetDraftTool(AgTool),
+    SetDraftAccount(u64),
+    /// Opens the account list of an agent.
+    PickAgentAccount(u64),
+    /// Account id for the agent of the open `AgentAccount` sheet. A running agent restarts and resumes.
+    SetAgentAccount(u64),
+    NewAccount(AgTool),
+    StartNewAccount,
+    SignInAccount(u64),
+    RemoveAccount(u64),
 }
 
 /// Active `OSC 9;4` progress bar state retained per pane.
@@ -458,6 +476,7 @@ priv fn ch_settings_tab_label(tab: BtSettingsTab) -> str {
         .Terminal => "Terminal",
         .Behavior => "Behavior",
         .Keybindings => "Keybindings",
+        .Accounts => "Accounts",
     }
 }
 
@@ -2375,6 +2394,7 @@ priv fn ch_nav_symbol(tab: BtSettingsTab) -> str {
         .Terminal => "terminal.fill",
         .Behavior => "slider.horizontal.3",
         .Keybindings => "keyboard",
+        .Accounts => "person.2",
     }
 }
 
@@ -2619,6 +2639,7 @@ priv fn bt_draw_settings(m: BtWinModel, pal: ChPalette, tab: BtSettingsTab, mut 
                                 .Terminal => bt_settings_terminal(m, pal, mut v),
                                 .Behavior => bt_settings_behavior(m, pal, mut v),
                                 .Keybindings => bt_settings_keybindings(m, pal, mut v),
+                                .Accounts => ac_draw_settings(m, pal, mut v),
                             }
                         }
                     }
@@ -2638,6 +2659,7 @@ priv fn ch_confirm_detail(kind: BtConfirmKind, running_count: u64, title: str) -
     match kind {
         .ImportGhostty => "",
         .RemoveAgent(_) => "This deletes the worktree folder. The branch and its commits stay in the repository.",
+        .RemoveAccount(_) => "This signs the account out on this Mac. Conversations stay.",
         .ClipboardWrite => {
             if clean.is_empty() { return "A terminal program wants to copy text to your clipboard." }
             let preview = ch_truncate_utf8(clean, 96u64)
@@ -2691,12 +2713,14 @@ priv fn bt_draw_confirm(
         .ImportGhostty => "Replace existing config?",
         .ClipboardWrite => "Allow clipboard write?",
         .RemoveAgent(_) => "Remove agent?",
+        .RemoveAccount(_) => "Remove account?",
     }
     let action: str = match kind {
         .QuitApp => "Quit",
         .ImportGhostty => "Replace",
         .ClipboardWrite => "Allow",
         .RemoveAgent(_) => "Remove",
+        .RemoveAccount(_) => "Remove",
         .ClosePane(_) | .CloseTab(_) | .CloseWindow => "Close",
     }
     let (symbol, tone): (str, ChTone) = match kind {
@@ -2705,6 +2729,7 @@ priv fn bt_draw_confirm(
         .ImportGhostty => ("arrow.down.doc.fill", ChTone.Info),
         .ClipboardWrite => ("doc.on.clipboard", ChTone.Info),
         .RemoveAgent(_) => ("trash", ChTone.Warning),
+        .RemoveAccount(_) => ("trash", ChTone.Warning),
     }
     let detail = ch_confirm_detail(kind, running_count, title)
     let card_w = ch_clamp_dim(m.win_w, 360.0)
@@ -2802,7 +2827,9 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             .None => {}
             .Palette { query, selected } => bt_draw_palette(m, pal, query, selected, mut v),
             .Settings { tab } => bt_draw_settings(m, pal, tab, mut v),
-            .NewAgent { project_id, name, worktree } => sb_draw_new_agent(m, pal, project_id, name, worktree, mut v),
+            .NewAgent { draft, name } => sb_draw_new_agent(m, pal, draft, name, mut v),
+            .NewAccount { tool, name } => ac_draw_new_account(m, pal, tool, name, mut v),
+            .AgentAccount { agent_id } => ac_draw_agent_account(m, pal, agent_id, mut v),
             .Confirm { kind, running_count, title } => {
                 bt_draw_confirm(m, pal, kind, running_count, title, mut v)
             }

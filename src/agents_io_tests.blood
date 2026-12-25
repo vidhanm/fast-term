@@ -9,7 +9,7 @@ test "a board survives save and load" {
         assert agio_load("/h") == AgBoard {}
         let b: AgBoard = AgBoard {}
         let p: u64 = ag_add_project(mut b, "/src/app", true)
-        let _ = ag_add_agent(mut b, p, "one", true, "s", agio_worktree_root("/h"))
+        let _ = ag_add_agent(mut b, AgDraft { project_id: p, worktree: true }, "one", "s", agio_worktree_root("/h"))
         assert agio_save("/h", b)
         assert agio_load("/h") == b
         assert !std.sys.Fs.exists("/h/board.json.bad")?

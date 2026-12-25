@@ -345,12 +345,11 @@ priv fn sb_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
 priv fn sb_draw_new_agent(
     m: BtWinModel,
     pal: ChPalette,
-    project_id: u64,
+    draft: AgDraft,
     name: str,
-    worktree: bool,
     mut v: ui.View<BtMsg>,
 ) {
-    let (project, is_git): (str, bool) = if ag_find_project(m.board, project_id) is .Some(i) {
+    let (project, is_git): (str, bool) = if ag_find_project(m.board, draft.project_id) is .Some(i) {
         (sb_name(m.board.projects[i].name, "project"), m.board.projects[i].is_git)
     } else {
         ("project", false)
@@ -371,7 +370,7 @@ priv fn sb_draw_new_agent(
                     sb_draw_name_field(mut v, pal, name, inner_w - 28.0)
                     v.col("options", ch_group_box(mut v, pal)) { mut v =>
                         if is_git {
-                            ch_settings_toggle(mut v, "worktree", pal, "Own worktree", worktree, .ToggleNewAgentWorktree)
+                            ch_settings_toggle(mut v, "worktree", pal, "Own worktree", draft.worktree, .ToggleNewAgentWorktree)
                         } else {
                             v.row("worktree", ch_row_box()) { mut v =>
                                 v.text_box("label", "Own worktree", .Fill, .Hug,

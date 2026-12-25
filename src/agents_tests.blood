@@ -7,9 +7,9 @@ priv const AGT_ROOT: str = "/h/worktrees"
 priv fn agt_board() -> AgBoard {
     let b: AgBoard = AgBoard {}
     let p: u64 = ag_add_project(mut b, "/src/My App/", true)
-    let _ = ag_add_agent(mut b, p, "chat", false, "s-2", AGT_ROOT)
-    let _ = ag_add_agent(mut b, p, "Fix login!", true, "s-3", AGT_ROOT)
-    let _ = ag_add_agent(mut b, p, "fix  LOGIN", true, "s-4", AGT_ROOT)
+    let _ = ag_add_agent(mut b, AgDraft { project_id: p, worktree: false }, "chat", "s-2", AGT_ROOT)
+    let _ = ag_add_agent(mut b, AgDraft { project_id: p, worktree: true }, "Fix login!", "s-3", AGT_ROOT)
+    let _ = ag_add_agent(mut b, AgDraft { project_id: p, worktree: true }, "fix  LOGIN", "s-4", AGT_ROOT)
     b
 }
 
@@ -21,7 +21,7 @@ test "projects are unique by path and named by their folder" {
     assert b.projects.len() == 1
     assert !ag_remove_project(mut b, 1)
     let other: u64 = ag_add_project(mut b, "/src/other", false)
-    assert ag_add_agent(mut b, other, "x", true, "s", AGT_ROOT) == .None
+    assert ag_add_agent(mut b, AgDraft { project_id: other, worktree: true }, "x", "s", AGT_ROOT) == .None
     assert ag_remove_project(mut b, other)
     assert !ag_remove_project(mut b, other)
 }
@@ -32,14 +32,14 @@ test "worktree slugs are safe and unique" {
     assert b.agents[2].place == .Worktree { dir: "/h/worktrees/my-app-1/fix-login-2", branch: "agent/fix-login-2" }
     assert ag_slug("--; rm -rf $$HOME/..") == "rm-rf-home"
     assert ag_slug("日本") == ""
-    let _ = ag_add_agent(mut b, 1, "  ", true, "s", AGT_ROOT)
-    let _ = ag_add_agent(mut b, 1, "日本", true, "s", AGT_ROOT)
-    let _ = ag_add_agent(mut b, 1, "", false, "s", AGT_ROOT)
+    let _ = ag_add_agent(mut b, AgDraft { project_id: 1, worktree: true }, "  ", "s", AGT_ROOT)
+    let _ = ag_add_agent(mut b, AgDraft { project_id: 1, worktree: true }, "日本", "s", AGT_ROOT)
+    let _ = ag_add_agent(mut b, AgDraft { project_id: 1, worktree: false }, "", "s", AGT_ROOT)
     assert b.agents[3].name == "agent-1"
     assert b.agents[4].name == "日本"
     assert b.agents[4].place == .Worktree { dir: "/h/worktrees/my-app-1/agent-2", branch: "agent/agent-2" }
     assert b.agents[5].name == "agent-3"
-    assert ag_add_agent(mut b, 99, "x", false, "s", AGT_ROOT) == .None
+    assert ag_add_agent(mut b, AgDraft { project_id: 99, worktree: false }, "x", "s", AGT_ROOT) == .None
 }
 
 test "reports notify once and mark the agent unseen" {
@@ -130,18 +130,18 @@ test "shell words keep hostile text as text" {
 
 test "launch and remove commands" {
     let b: AgBoard = agt_board()
-    let folder: AgLaunch = ag_launch(b, 2, "/h/it's.json", "/h/status/2") ?? fail_launch()
+    let folder: AgLaunch = ag_launch(b, 2, "/h/it's.json", "/h/status/2", "/h/accounts") ?? fail_launch()
     assert folder.cwd == "/src/My App"
     assert !folder.cmd.contains("git ")
     assert folder.cmd.ends_with(r#"export FAST_TERM_STATUS='/h/status/2'; exec claude --settings '/h/it'\''s.json' "$ft_flag" "$ft_id""#)
-    let tree: AgLaunch = ag_launch(b, 3, "/h/hooks.json", "/h/status/3") ?? fail_launch()
+    let tree: AgLaunch = ag_launch(b, 3, "/h/hooks.json", "/h/status/3", "/h/accounts") ?? fail_launch()
     assert tree.cmd.starts_with("ft_dir='/h/worktrees/my-app-1/fix-login'; ft_branch='agent/fix-login'; ")
     assert ag_remove_launch(b, 2) == .None
     let gone: AgLaunch = ag_remove_launch(b, 3) ?? fail_launch()
     assert gone.cwd == "/src/My App"
     assert !gone.cmd.contains("--force")
     let _ = ag_apply(mut b, 3, .Started { mux_id: 1 })
-    assert ag_launch(b, 3, "/h", "/s") == .None
+    assert ag_launch(b, 3, "/h", "/s", "/h/accounts") == .None
     assert ag_remove_launch(b, 3) == .None
 }
 

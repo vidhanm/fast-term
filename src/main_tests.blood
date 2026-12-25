@@ -998,7 +998,7 @@ test "a line field joins typed and pasted text within its limit" {
     assert bt_append_line("fix", " login\nsecond line", 64) == "fix login"
     assert bt_append_line("abc", "def", 5) == "abcde"
     assert bt_append_line("abcdef", "g", 5) == "abcdef"
-    assert bt_overlay_takes_text(.NewAgent { project_id: 1, name: "", worktree: false })
+    assert bt_overlay_takes_text(.NewAgent { draft: AgDraft { project_id: 1, worktree: false }, name: "" })
     assert !bt_overlay_takes_text(.Settings { tab: .Appearance })
 }
 
@@ -1007,6 +1007,7 @@ test "the sidebar takes its width from the terminal area and its pointer events 
     m.win_w = 1200.0
     m.win_h = 700.0
     m.top_inset = 32.0
+    m.sidebar_open = true
     let area = bt_ws_bounds(m)
     assert area.x == sb_width(m) && area.x > 0.0
     assert area.x + area.w == 1200.0

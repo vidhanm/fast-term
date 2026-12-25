@@ -155,7 +155,7 @@ test "the new agent sheet sends its actions and offers no worktree outside Git" 
     let .Some(m) = sbt_model() else { assert false; return }
     let card = ui.key("bt_root").child("sb_new_overlay").child("anchor").child("shadow").child("card")
     let toggle = card.child("options").child("worktree")
-    m.overlay = .NewAgent { project_id: 1, name: "", worktree: true }
+    m.overlay = .NewAgent { draft: AgDraft { project_id: 1, worktree: true }, name: "" }
     let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
     defer scene.close()
     scene.prefer(.Instant)
@@ -164,7 +164,7 @@ test "the new agent sheet sends its actions and offers no worktree outside Git" 
     assert sbt_click(mut scene, mut m, mut shell, toggle) == .Some(.ToggleNewAgentWorktree)
     assert sbt_click(mut scene, mut m, mut shell, card.child("actions").child("cancel")) == .Some(.CloseOverlay)
     assert sbt_click(mut scene, mut m, mut shell, card.child("actions").child("start")) == .Some(.StartNewAgent)
-    m.overlay = .NewAgent { project_id: 2, name: "x", worktree: false }
+    m.overlay = .NewAgent { draft: AgDraft { project_id: 2, worktree: false }, name: "x" }
     scene.invalidate()
     let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
     assert sbt_click(mut scene, mut m, mut shell, toggle) is .None

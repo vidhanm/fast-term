@@ -201,16 +201,18 @@ priv fn ah_open_tab(
     .Some(app.wins[wi3].model.panes[pi].mux_id)
 }
 
-/// Starts or resumes a stopped agent in a new tab.
-priv fn ah_launch(mut app: BtApp, win_id: u64, agent_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
-    let .Some(i) = ag_find_agent(app.board, agent_id) else { return }
+/// Starts or resumes a stopped agent in a new tab. False when no process started.
+priv fn ah_launch(mut app: BtApp, win_id: u64, agent_id: u64, mux: view BtMux, now_ns: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(i) = ag_find_agent(app.board, agent_id) else { return false }
     let name = app.board.agents[i].name.clone()
     let status = agio_status_path(app.agent_home, agent_id)
-    let .Some(launch) = ag_launch(app.board, agent_id, agio_hooks_path(app.agent_home), status) else { return }
+    let .Some(launch) = ag_launch(app.board, agent_id, agio_hooks_path(app.agent_home), status, agio_accounts_root(app.agent_home)) else { return false }
     agio_clear_status(app.agent_home, agent_id)
     if ah_open_tab(mut app, win_id, name, launch, mux, now_ns) is .Some(mux_id) {
         ah_event(mut app, agent_id, .Started { mux_id })
+        return true
     }
+    false
 }
 
 /// Closes the tab that holds `mux_id`, if it is still open.
@@ -238,7 +240,7 @@ priv fn ah_remove_worktree(mut app: BtApp, win_id: u64, agent_id: u64, mux: view
 /// Shows the agent's tab, or starts the agent when it has none.
 priv fn ah_open(mut app: BtApp, win_id: u64, agent_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some((target, tab)) = ah_agent_tab(app, agent_id) else {
-        ah_launch(mut app, win_id, agent_id, mux, now_ns)
+        let _ = ah_launch(mut app, win_id, agent_id, mux, now_ns)
         return
     }
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), target) else { return }
@@ -293,6 +295,73 @@ priv fn ah_current_project(app: BtApp, win_id: u64) -> Option<u64> {
     if app.board.projects.len() > 0 { .Some(app.board.projects[0].id) } else { .None }
 }
 
+priv fn ah_names_something(ov: BtOverlay) -> bool {
+    (ov is .NewAgent { .. }) || (ov is .NewAccount { .. })
+}
+
+/// A new agent starts with the tool and account of the newest agent in the project, else of the newest agent.
+priv fn ah_draft(b: AgBoard, project_id: u64, worktree: bool) -> AgDraft {
+    let draft = AgDraft { project_id, worktree }
+    let same_project = false
+    for i in 0..b.agents.len() {
+        let here = b.agents[i].project_id == project_id
+        if here || !same_project {
+            draft.tool = b.agents[i].tool
+            draft.account_id = b.agents[i].account_id
+        }
+        if here { same_project = true }
+    }
+    draft
+}
+
+priv fn ah_edit_draft(mut win: BtWin, tool: Option<AgTool>, account_id: u64) {
+    let prev = std.mem.replace(mut win.model.overlay, BtOverlay.None)
+    match move prev {
+        .NewAgent { draft, name } => {
+            win.model.overlay = .NewAgent { draft: AgDraft { tool: tool ?? draft.tool, account_id, ..draft }, name }
+            win.model.dirty = true
+        }
+        other => { win.model.overlay = move other }
+    }
+}
+
+/// Opens the tab where the tool's own sign-in runs.
+priv fn ah_sign_in(mut app: BtApp, win_id: u64, account_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(i) = ag_find_account(app.board, account_id) else { return }
+    let name = app.board.accounts[i].name.clone()
+    let .Some(launch) = ag_sign_in_launch(app.board, account_id, agio_accounts_root(app.agent_home)) else { return }
+    if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { app.wins[wi].model.overlay = BtOverlay.None }
+    let _ = ah_open_tab(mut app, win_id, "Sign in: $name", launch, mux, now_ns)
+}
+
+/// Takes the account off the board, then signs out and deletes its folder in a tab.
+priv fn ah_remove_account(mut app: BtApp, win_id: u64, account_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(i) = ag_find_account(app.board, account_id) else { return }
+    let name = app.board.accounts[i].name.clone()
+    let .Some(launch) = ag_sign_out_launch(app.board, account_id, agio_accounts_root(app.agent_home)) else { return }
+    if !ag_remove_account(mut app.board, account_id) {
+        bt_set_toast(mut app, win_id, "An agent still uses $name", now_ns)
+        return
+    }
+    app.board_dirty = true
+    let _ = ah_open_tab(mut app, win_id, "Remove $name", launch, mux, now_ns)
+}
+
+/// Moves an agent to another account. A running agent restarts there and resumes its conversation.
+priv fn ah_set_account(mut app: BtApp, win_id: u64, agent_id: u64, account_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(i) = ag_find_agent(app.board, agent_id) else { return }
+    let run = app.board.agents[i].run
+    if (run is .Removing { .. }) || app.board.agents[i].account_id == account_id { return }
+    let live = run is .Running { .. }
+    let old = ah_run_mux(run)
+    let _ = ah_apply(mut app, agent_id, .Closed)
+    if !ag_set_account(mut app.board, agent_id, account_id) { return }
+    app.board_dirty = true
+    // The old process must stop first: two processes must not write one conversation.
+    if old is .Some(mux_id) { ah_close_tab(mut app, mux_id, mux, now_ns) }
+    if live { let _ = ah_launch(mut app, win_id, agent_id, mux, now_ns) }
+}
+
 /// Handles the sidebar and agent messages of window `win_id`.
 priv fn ah_handle_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
     let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
@@ -324,18 +393,18 @@ priv fn ah_handle_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, 
         .NewAgent(project_id) => {
             if ag_find_project(app.board, project_id) is .Some(i) {
                 let worktree = app.board.projects[i].is_git
-                ah_show(mut app, wi, .NewAgent { project_id, name: "", worktree })
+                ah_show(mut app, wi, .NewAgent { draft: ah_draft(app.board, project_id, worktree), name: "" })
             }
         }
         .ToggleNewAgentWorktree => {
             let prev = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
             match move prev {
-                .NewAgent { project_id, name, worktree } => {
-                    let is_git = match ag_find_project(app.board, project_id) {
+                .NewAgent { draft, name } => {
+                    let is_git = match ag_find_project(app.board, draft.project_id) {
                         .Some(i) => app.board.projects[i].is_git,
                         .None => false,
                     }
-                    app.wins[wi].model.overlay = .NewAgent { project_id, name: name.clone(), worktree: is_git && !worktree }
+                    app.wins[wi].model.overlay = .NewAgent { draft: AgDraft { worktree: is_git && !draft.worktree, ..draft }, name }
                     app.wins[wi].model.dirty = true
                 }
                 other => { app.wins[wi].model.overlay = move other }
@@ -344,12 +413,12 @@ priv fn ah_handle_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, 
         .StartNewAgent => {
             let prev = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
             app.wins[wi].model.dirty = true
-            if move prev is .NewAgent { project_id, name, worktree } {
+            if move prev is .NewAgent { draft, name } {
                 let root = agio_worktree_root(app.agent_home)
                 let session = agio_new_session_id()
-                if ag_add_agent(mut app.board, project_id, name.trim(), worktree, session, root) is .Some(id) {
+                if ag_add_agent(mut app.board, draft, name.trim(), session, root) is .Some(id) {
                     app.board_dirty = true
-                    ah_launch(mut app, win_id, id, mux, now_ns)
+                    if !ah_launch(mut app, win_id, id, mux, now_ns) { let _ = ag_forget_agent(mut app.board, id) }
                 }
             }
         }
@@ -371,6 +440,32 @@ priv fn ah_handle_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, 
             let _ = ah_apply(mut app, id, .Closed)
             if ag_forget_agent(mut app.board, id) { app.board_dirty = true }
             if ah_run_mux(run) is .Some(old) { ah_close_tab(mut app, old, mux, now_ns) }
+        }
+        .SetDraftTool(tool) => ah_edit_draft(mut app.wins[wi], .Some(tool), 0),
+        .SetDraftAccount(id) => ah_edit_draft(mut app.wins[wi], .None, id),
+        .PickAgentAccount(agent_id) => ah_show(mut app, wi, .AgentAccount { agent_id }),
+        .SetAgentAccount(account_id) => {
+            let prev = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+            app.wins[wi].model.dirty = true
+            if move prev is .AgentAccount { agent_id } {
+                ah_set_account(mut app, win_id, agent_id, account_id, mux, now_ns)
+            }
+        }
+        .NewAccount(tool) => ah_show(mut app, wi, .NewAccount { tool, name: "" }),
+        .StartNewAccount => {
+            let prev = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+            app.wins[wi].model.dirty = true
+            if move prev is .NewAccount { tool, name } {
+                let id = ag_add_account(mut app.board, tool, name)
+                app.board_dirty = true
+                ah_sign_in(mut app, win_id, id, mux, now_ns)
+            }
+        }
+        .SignInAccount(id) => ah_sign_in(mut app, win_id, id, mux, now_ns),
+        .RemoveAccount(id) => {
+            let .Some(i) = ag_find_account(app.board, id) else { return }
+            let title = app.board.accounts[i].name.clone()
+            ah_show(mut app, wi, .Confirm { kind: .RemoveAccount(id), running_count: 0, title })
         }
         _ => {}
     }

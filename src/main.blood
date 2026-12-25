@@ -4193,7 +4193,7 @@ priv fn bt_clipboard_preview(text: str) -> str {
 }
 
 priv fn bt_overlay_takes_text(ov: BtOverlay) -> bool {
-    (ov is .Palette { .. }) || (ov is .NewAgent { .. })
+    (ov is .Palette { .. }) || ah_names_something(ov)
 }
 
 /// Appends the first line of `extra` to `base`, up to `max_bytes` in total.
@@ -4212,12 +4212,12 @@ priv fn bt_overlay_append(mut win: BtWin, extra: str) {
             win.model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
             win.model.dirty = true
         }
-        .NewAgent { project_id, name, worktree } => {
-            win.model.overlay = BtOverlay.NewAgent {
-                project_id,
-                name: bt_append_line(name, extra, ah_NAME_MAX_BYTES),
-                worktree,
-            }
+        .NewAgent { draft, name } => {
+            win.model.overlay = BtOverlay.NewAgent { draft, name: bt_append_line(name, extra, ah_NAME_MAX_BYTES) }
+            win.model.dirty = true
+        }
+        .NewAccount { tool, name } => {
+            win.model.overlay = BtOverlay.NewAccount { tool, name: bt_append_line(name, extra, ah_NAME_MAX_BYTES) }
             win.model.dirty = true
         }
         other => {
@@ -4805,6 +4805,7 @@ priv fn bt_handle_msg(
             if kind_opt is .Some(kind) {
                 match kind {
                     .RemoveAgent(id) => ah_remove_worktree(mut app, win_id, id, mux, now_ns),
+                    .RemoveAccount(id) => ah_remove_account(mut app, win_id, id, mux, now_ns),
                     .ClosePane(raw) => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                             if bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) is .Some(pid) {
@@ -4848,7 +4849,9 @@ priv fn bt_handle_msg(
             }
         }
         .ToggleSidebar | .AddProject | .ToggleProject(_) | .RemoveProject(_) | .NewAgent(_)
-        | .ToggleNewAgentWorktree | .StartNewAgent | .OpenAgent(_) | .StopAgent(_) | .RemoveAgent(_) => ah_handle_msg(mut app, win_id, msg, mux, now_ns),
+        | .ToggleNewAgentWorktree | .StartNewAgent | .OpenAgent(_) | .StopAgent(_) | .RemoveAgent(_)
+        | .SetDraftTool(_) | .SetDraftAccount(_) | .PickAgentAccount(_) | .SetAgentAccount(_) | .NewAccount(_)
+        | .StartNewAccount | .SignInAccount(_) | .RemoveAccount(_) => ah_handle_msg(mut app, win_id, msg, mux, now_ns),
         .ConfirmCancel => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
@@ -4860,6 +4863,7 @@ priv fn bt_handle_msg(
                         .ClipboardWrite => {
                             app.wins[wi].pending_clipboard = ""
                         }
+                        .RemoveAccount(_) => { app.wins[wi].model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Accounts } }
                         .ClosePane(_) | .CloseTab(_) | .CloseWindow | .QuitApp | .RemoveAgent(_) => {}
                     }
                 }
@@ -5157,19 +5161,26 @@ priv fn bt_handle_overlay_event(
             if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
                 bt_overlay_append(mut app.wins[wi], " ")
             }
-        } else if app.wins[wi].model.overlay is BtOverlay.NewAgent { .. } {
+        } else if app.wins[wi].model.overlay is BtOverlay.AgentAccount { .. } {
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                bt_handle_msg(mut app, win_id, BtMsg.CloseOverlay, mux, now_ns)
+            }
+        } else if ah_names_something(app.wins[wi].model.overlay) {
             let first_press: bool = (ev.mods & ui.engine.MOD_REPEAT) == 0u32
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
                 bt_handle_msg(mut app, win_id, BtMsg.CloseOverlay, mux, now_ns)
             } else if ev.a == ui.engine.HOST_KEY_ENTER && first_press {
-                bt_handle_msg(mut app, win_id, BtMsg.StartNewAgent, mux, now_ns)
+                let start = if app.wins[wi].model.overlay is .NewAccount { .. } { BtMsg.StartNewAccount } else { BtMsg.StartNewAgent }
+                bt_handle_msg(mut app, win_id, start, mux, now_ns)
             } else if ev.a == ui.engine.HOST_KEY_TAB && first_press && no_chord {
                 bt_handle_msg(mut app, win_id, BtMsg.ToggleNewAgentWorktree, mux, now_ns)
             } else if ev.a == ui.engine.HOST_KEY_BACKSPACE {
                 let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
-                if move prev is .NewAgent { project_id, name, worktree } {
-                    app.wins[wi].model.overlay = BtOverlay.NewAgent { project_id, name: bt_pop_utf8_scalar(name), worktree }
-                    app.wins[wi].model.dirty = true
+                app.wins[wi].model.dirty = true
+                app.wins[wi].model.overlay = match move prev {
+                    .NewAgent { draft, name } => .NewAgent { draft, name: bt_pop_utf8_scalar(name) },
+                    .NewAccount { tool, name } => .NewAccount { tool, name: bt_pop_utf8_scalar(name) },
+                    other => move other,
                 }
             } else if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
                 bt_overlay_append(mut app.wins[wi], " ")
@@ -6095,7 +6106,7 @@ priv fn bt_run_headless_demo(
                 if parsed.headless_mode != .AgentsEmpty { sb_fill_demo(mut app.wins[wi].model) }
                 let _ = ly_select_tab(mut app.wins[wi].model.ws, 0u64)
                 if parsed.headless_mode is .AgentsSheet {
-                    app.wins[wi].model.overlay = .NewAgent { project_id: 1, name: "fix login", worktree: true }
+                    app.wins[wi].model.overlay = .NewAgent { draft: AgDraft { project_id: 1, worktree: true }, name: "fix login" }
                 }
                 app.wins[wi].model.dirty = true
             }

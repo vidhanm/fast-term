@@ -1,0 +1,8 @@
+/// Account screens: the Accounts settings tab and the two account sheets (`ac_`).
+namespace fast_term
+
+priv fn ac_draw_settings(_m: BtWinModel, _pal: ChPalette, mut _v: ui.View<BtMsg>) {}
+
+priv fn ac_draw_new_account(_m: BtWinModel, _pal: ChPalette, _tool: AgTool, _name: str, mut _v: ui.View<BtMsg>) {}
+
+priv fn ac_draw_agent_account(_m: BtWinModel, _pal: ChPalette, _agent_id: u64, mut _v: ui.View<BtMsg>) {}

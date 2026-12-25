@@ -99,3 +99,5 @@ priv fn agio_new_session_id() -> str needs { std.sys.Random } {
     let id: std.Uuid = std.Uuid.v4() catch { std.os.Errno { .. } => return "" }
     id.text()
 }
+
+priv fn agio_accounts_root(home: str) -> str { std.path.join(home, "accounts") }
