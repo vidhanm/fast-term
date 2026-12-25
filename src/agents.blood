@@ -13,6 +13,29 @@ priv const AG_SH_WORKTREE: str = r#"if [ ! -e "$ft_dir/.git" ]; then git worktre
 /// Resumes the session `$ft_id` only when Claude saved it. `find` is here because zsh stops on a glob without a match.
 priv const AG_SH_SESSION: str = r#"ft_flag=--session-id; find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/" -maxdepth 2 -name "$ft_id.jsonl" 2>/dev/null | grep -q . && ft_flag=--resume; "#
 
+/// Continues the conversation that the `SessionStart` hook recorded, only when Codex saved it.
+priv const AG_SH_CODEX_SESSION: str = r#"ft_id=$(cat "$FAST_TERM_STATUS.session" 2>/dev/null); case "$ft_id" in ''|*[!0-9a-fA-F-]*) ft_id= ;; esac; if [ -n "$ft_id" ] && find "${CODEX_HOME:-$HOME/.codex}/sessions/" -name "*$ft_id.jsonl*" 2>/dev/null | grep -q .; then set -- resume "$ft_id"; else set --; fi; "#
+
+priv const AG_SH_NEED_CLAUDE: str = r#"command -v claude >/dev/null 2>&1 || { echo "Claude Code is not installed. To install it, run: curl -fsSL https://claude.ai/install.sh | bash"; exit 1; }; "#
+priv const AG_SH_NEED_CODEX: str = r#"command -v codex >/dev/null 2>&1 || { echo "Codex is not installed. To install it, run: npm install -g @openai/codex"; exit 1; }; "#
+
+/// Variables that select another sign-in than the one in the account's folder, and those of a parent agent.
+priv const AG_SH_CLAUDE_ENV: str = r#"unset ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_CUSTOM_HEADERS CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_REFRESH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR CLAUDE_SECURESTORAGE_CONFIG_DIR AWS_BEARER_TOKEN_BEDROCK CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY CLAUDE_CODE_USE_MANTLE CLAUDE_CODE_USE_ANTHROPIC_AWS CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD CLAUDECODE CLAUDE_CODE_CHILD_SESSION CLAUDE_CODE_SESSION_ID CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN; export CLAUDE_CONFIG_DIR="$ft_home"; "#
+priv const AG_SH_CODEX_ENV: str = r#"unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN CODEX_THREAD_ID CODEX_SESSION_ID; export CODEX_HOME="$ft_home"; "#
+
+/// Creates the private folder `$ft_home`. New files are private, because of the `umask`.
+priv const AG_SH_ACCOUNT_FOLDER: str = r#"umask 077; if [ -L "$ft_home" ]; then echo "The account folder is a link: $ft_home"; exit 1; fi; mkdir -p "$ft_home" && chmod 700 "$ft_home" || exit 1; ft_link() { [ -e "$ft_home/$1" ] || [ -L "$ft_home/$1" ] || [ ! -e "$ft_src/$1" ] || ln -s "$ft_src/$1" "$ft_home/$1" || exit 1; }; "#
+
+/// Shares the history and the user's own setup. Sign-in data and caches stay in the account's folder.
+priv const AG_SH_CLAUDE_SHARE: str = r#"ft_src="$HOME/.claude"; for ft_n in projects session-env file-history shell-snapshots todos paste-cache tasks plans transcripts plugins; do mkdir -p "$ft_src/$ft_n" || exit 1; ft_link "$ft_n"; done; [ -e "$ft_src/history.jsonl" ] || : >> "$ft_src/history.jsonl" || exit 1; for ft_n in history.jsonl settings.json settings.local.json keybindings.json skills commands agents themes output-styles rules hooks workflows; do ft_link "$ft_n"; done; [ -e "$ft_home/CLAUDE.md" ] || printf '%s\n' '@~/.claude/CLAUDE.md' > "$ft_home/CLAUDE.md" || exit 1; ft_theme=$(plutil -extract theme raw -o - "$HOME/.claude.json" 2>/dev/null) || ft_theme=dark; case "$ft_theme" in ''|*[!a-z-]*) ft_theme=dark ;; esac; [ -e "$ft_home/.claude.json" ] || printf '{"hasCompletedOnboarding":true,"theme":"%s"}\n' "$ft_theme" > "$ft_home/.claude.json" || exit 1; "#
+priv const AG_SH_CODEX_SHARE: str = r#"ft_src="$HOME/.codex"; for ft_n in sessions archived_sessions; do mkdir -p "$ft_src/$ft_n" || exit 1; ft_link "$ft_n"; done; [ -e "$ft_src/history.jsonl" ] || : >> "$ft_src/history.jsonl" || exit 1; for ft_n in history.jsonl config.toml hooks.json AGENTS.md AGENTS.override.md prompts skills rules plugins; do ft_link "$ft_n"; done; "#
+
+/// Deletes `$ft_root/$ft_num` only. `rm` removes the links in it and does not follow them.
+priv const AG_SH_DELETE_ACCOUNT: str = r#"case "$ft_num" in ''|0*|*[!0-9]*) echo "Not an account folder: $ft_num"; exit 1 ;; esac; cd -P "$ft_root" || exit 1; if [ -L "./$ft_num" ] || [ ! -d "./$ft_num" ]; then echo "Not an account folder: $ft_root/$ft_num"; exit 1; fi; rm -rf "./$ft_num" || exit 1; "#
+
+/// The payload has the session id. A quote inside a prompt is escaped there, so only the real field matches.
+priv const AG_CODEX_SESSION_HOOK: str = r#"ft_id=$(sed -n 's/.*"session_id":"\([0-9a-fA-F-]*\)".*/\1/p'); [ -z "$FAST_TERM_STATUS" ] || [ -z "$ft_id" ] || printf %s "$ft_id" > "$FAST_TERM_STATUS.session""#
+
 /// What Claude does now, as its hooks report it.
 @derive(Copy, Eq, Show)
 priv enum AgActivity {
@@ -245,10 +268,7 @@ priv fn ag_add_agent(
     let AgDraft { project_id, worktree, tool, account_id } = draft
     let .Some(pi) = ag_find_project(b, project_id) else { return .None }
     if worktree && !b.projects[pi].is_git { return .None }
-    if account_id != 0 {
-        let .Some(ai) = ag_find_account(b, account_id) else { return .None }
-        if b.accounts[ai].tool != tool { return .None }
-    }
+    if !ag_account_fits(b, tool, account_id) { return .None }
     let trimmed: str = name.trim()
     let full: str = if trimmed.is_empty() { ag_free_name(b, project_id) } else { trimmed }
     let place: AgPlace = if worktree {
@@ -339,16 +359,81 @@ priv fn ag_launch(b: AgBoard, agent_id: u64, hooks_path: str, status_path: str, 
     let .Some(i) = ag_find_agent(b, agent_id) else { return .None }
     if ag_is_live(b.agents[i].run) { return .None }
     let .Some(pi) = ag_find_project(b, b.agents[i].project_id) else { return .None }
-    let cmd: str = ""
+    let account_id: u64 = b.agents[i].account_id
+    let tool: AgTool = b.agents[i].tool
+    let cmd: str = ag_need(tool)
+    if account_id != 0 {
+        let .Some(home) = ag_account_home(b, account_id, accounts_root) else { return .None }
+        cmd.push("ft_home=${ag_quote(home)}; ")
+        cmd.push(r#"[ -d "$ft_home" ] || { echo "This account is not signed in. Sign in to it from the sidebar first."; exit 1; }; "#)
+        cmd.push(ag_account_env(tool))
+    }
     if b.agents[i].place is .Worktree { dir, branch } {
         cmd.push("ft_dir=${ag_quote(dir)}; ft_branch=${ag_quote(branch)}; ")
         cmd.push(AG_SH_WORKTREE)
     }
-    cmd.push("ft_id=${ag_quote(b.agents[i].session_id)}; ")
-    cmd.push(AG_SH_SESSION)
-    cmd.push("export FAST_TERM_STATUS=${ag_quote(status_path)}; ")
-    cmd.push("exec claude --settings ${ag_quote(hooks_path)} \"$$ft_flag\" \"$$ft_id\"")
+    let status: str = "export FAST_TERM_STATUS=${ag_quote(status_path)}; "
+    match tool {
+        .Claude => {
+            cmd.push("ft_id=${ag_quote(b.agents[i].session_id)}; ")
+            cmd.push(AG_SH_SESSION)
+            cmd.push(status)
+            cmd.push("exec claude --settings ${ag_quote(hooks_path)} \"$$ft_flag\" \"$$ft_id\"")
+        },
+        .Codex => {
+            cmd.push(status)
+            cmd.push(AG_SH_CODEX_SESSION)
+            cmd.push("exec codex --no-daemon${ag_codex_hooks()} \"$$@\"")
+        },
+    }
     .Some(AgLaunch { cwd: b.projects[pi].path.clone(), cmd: cmd })
+}
+
+priv fn ag_sha256(text: str) -> str {
+    let raw: Vec<u8> = []
+    for byte in std.crypto.sha256(std.bytes.of_str(text)) { raw.push(byte) }
+    std.text.to_hex(raw)
+}
+
+priv fn ag_need(tool: AgTool) -> str { if tool == .Claude { AG_SH_NEED_CLAUDE } else { AG_SH_NEED_CODEX } }
+
+priv fn ag_account_env(tool: AgTool) -> str { if tool == .Claude { AG_SH_CLAUDE_ENV } else { AG_SH_CODEX_ENV } }
+
+/// The account's folder. `.None` for account 0, an unknown account or a root that is not a real absolute path.
+priv fn ag_account_home(b: AgBoard, account_id: u64, accounts_root: str) -> Option<str> {
+    if account_id == 0 || ag_find_account(b, account_id) is .None { return .None }
+    if !accounts_root.starts_with("/") || std.path.normalize(accounts_root) == "/" { return .None }
+    .Some(std.path.join(accounts_root, "$account_id"))
+}
+
+/// Codex options that add the hooks for this process only. `--no-daemon` keeps them and `$FAST_TERM_STATUS` in it. Codex skips a hook without a trusted hash,
+/// so each hook brings its own; the user's other hooks still need the user's review.
+priv fn ag_codex_hooks() -> str {
+    let out: str = ""
+    let trust: Vec<str> = []
+    let events: Vec<(str, str, u64, str)> = [
+        ("SessionStart", "session_start", 600, ""),
+        ("UserPromptSubmit", "user_prompt_submit", 600, "working"),
+        ("PreToolUse", "pre_tool_use", 600, "working"),
+        ("PermissionRequest", "permission_request", 600, "waiting"),
+        ("PostToolUse", "post_tool_use", 600, "working"),
+        ("Stop", "stop", 600, "done"),
+        ("Interrupt", "interrupt", 1, "idle"),
+    ]
+    for (event, label, timeout, word) in events {
+        let cmd: str = if word.is_empty() { AG_CODEX_SESSION_HOOK } else {
+            "cat >/dev/null; [ -z \"$$FAST_TERM_STATUS\" ] || printf $word > \"$$FAST_TERM_STATUS\""
+        }
+        let text: str = std.json.encode(cmd)
+        out.push(" -c ${ag_quote("hooks.$event=[{hooks=[{type=\"command\",command=$text,timeout=$timeout}]}]")}")
+        // Codex hashes this exact form: sorted keys and no spaces.
+        let identity: str = "{\"event_name\":\"$label\",\"hooks\":[{\"async\":false,\"command\":$text,\"timeout\":$timeout,\"type\":\"command\"}]}"
+        let hash: str = ag_sha256(identity)
+        trust.push("\"/<session-flags>/config.toml:$label:0:0\"={trusted_hash=\"sha256:$hash\"}")
+    }
+    let states: str = std.text.join(trust, ",")
+    out.push(" -c ${ag_quote("hooks.state={$states}")}")
+    out
 }
 
 /// The command that removes the agent's worktree. Git refuses if the worktree has changes.
@@ -416,6 +501,7 @@ priv fn ag_hooks_json() -> str {
         ag_hook("SessionStart", "startup|resume|clear|fork", "idle"),
         ag_hook("UserPromptSubmit", "", "working"),
         "    \"PreToolUse\": [\n  ${ag_hook_entry("^(?!(AskUserQuestion|ExitPlanMode)$$)", "working")},\n  ${ag_hook_entry("AskUserQuestion|ExitPlanMode", "waiting")}\n    ]",
+        ag_hook("PermissionRequest", "", "waiting"),
         ag_hook("PostToolUse", "", "working"),
         ag_hook("PostToolUseFailure", "", "working"),
         ag_hook("Notification", "permission_prompt|elicitation_dialog", "waiting"),
@@ -446,6 +532,15 @@ priv struct AgWireAgent {
     priv worktree_dir: Option<str>,
     priv branch: Option<str>,
     priv launched: bool = false,
+    priv tool: str = "claude",
+    priv account_id: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct AgWireAccount {
+    priv id: u64,
+    priv tool: str,
+    priv name: str,
 }
 
 @derive(std.Json)
@@ -454,6 +549,17 @@ priv struct AgWireBoard {
     priv next_id: u64 = 1,
     priv projects: Vec<AgWireProject> = [],
     priv agents: Vec<AgWireAgent> = [],
+    priv accounts: Vec<AgWireAccount> = [],
+}
+
+priv fn ag_tool_word(tool: AgTool) -> str { if tool == .Claude { "claude" } else { "codex" } }
+
+priv fn ag_parse_tool(word: str) -> Option<AgTool> {
+    match word {
+        "claude" => .Some(.Claude),
+        "codex" => .Some(.Codex),
+        _ => .None,
+    }
 }
 
 priv fn ag_encode(b: AgBoard) -> str {
@@ -466,6 +572,9 @@ priv fn ag_encode(b: AgBoard) -> str {
             is_git: p.is_git,
             collapsed: p.collapsed,
         })
+    }
+    for c in b.accounts {
+        wire.accounts.push(AgWireAccount { id: c.id, tool: ag_tool_word(c.tool), name: c.name.clone() })
     }
     for a in b.agents {
         let dir: Option<str> = .None
@@ -482,6 +591,8 @@ priv fn ag_encode(b: AgBoard) -> str {
             worktree_dir: dir,
             branch: branch,
             launched: a.launched,
+            tool: ag_tool_word(a.tool),
+            account_id: a.account_id,
         })
     }
     std.json.encode(wire)
@@ -506,9 +617,18 @@ priv fn ag_decode(text: str) -> Option<AgBoard> {
             collapsed: p.collapsed,
         })
     }
+    for c in wire.accounts {
+        if c.id == 0 || !ids.insert(c.id) { return .None }
+        let .Some(tool) = ag_parse_tool(c.tool) else { return .None }
+        top = std.num.max(top, c.id)
+        b.accounts.push(AgAccount { id: c.id, tool: tool, name: c.name.clone() })
+    }
     for a in wire.agents {
         if !ids.insert(a.id) || ag_find_project(b, a.project_id) is .None { return .None }
         top = std.num.max(top, a.id)
+        let .Some(tool) = ag_parse_tool(a.tool) else { return .None }
+        // An account that is gone, or belongs to the other tool, falls back to the usual sign-in.
+        let account_id: u64 = if ag_account_fits(b, tool, a.account_id) { a.account_id } else { 0 }
         let place: AgPlace = .ProjectFolder
         if a.worktree_dir is .Some(d) {
             let .Some(br) = a.branch else { return .None }
@@ -521,6 +641,8 @@ priv fn ag_decode(text: str) -> Option<AgBoard> {
             place: place,
             session_id: a.session_id.clone(),
             launched: a.launched,
+            tool: tool,
+            account_id: account_id,
         })
     }
     if std.num.max(top, b.next_id) >= AG_ID_LIMIT { return .None }
@@ -535,17 +657,79 @@ priv fn ag_find_account(b: AgBoard, account_id: u64) -> Option<u64> {
     .None
 }
 
+/// True for the usual sign-in (0) and for an account of the same tool.
+priv fn ag_account_fits(b: AgBoard, tool: AgTool, account_id: u64) -> bool {
+    if account_id == 0 { return true }
+    let .Some(i) = ag_find_account(b, account_id) else { return false }
+    b.accounts[i].tool == tool
+}
+
+priv fn ag_account_name_taken(b: AgBoard, tool: AgTool, name: str) -> bool {
+    for c in b.accounts {
+        if c.tool == tool && c.name == name { return true }
+    }
+    false
+}
+
 /// Adds an account. An empty name becomes `Claude 2`, `Codex 2` and so on.
-priv fn ag_add_account(mut _b: AgBoard, _tool: AgTool, _name: str) -> u64 { 0 }
+priv fn ag_add_account(mut b: AgBoard, tool: AgTool, name: str) -> u64 {
+    let full: str = name.trim()
+    if full.is_empty() {
+        let base: str = if tool == .Claude { "Claude" } else { "Codex" }
+        let n: u64 = 2
+        while ag_account_name_taken(b, tool, "$base $n") { n += 1 }
+        full = "$base $n"
+    }
+    let id: u64 = ag_take_id(mut b)
+    b.accounts.push(AgAccount { id: id, tool: tool, name: full })
+    id
+}
 
 /// Removes an account that no agent uses. Never touches the disk.
-priv fn ag_remove_account(mut _b: AgBoard, _account_id: u64) -> bool { false }
+priv fn ag_remove_account(mut b: AgBoard, account_id: u64) -> bool {
+    for a in b.agents {
+        if a.account_id == account_id { return false }
+    }
+    let .Some(i) = ag_find_account(b, account_id) else { return false }
+    let _ = b.accounts.remove(i) catch { std.NotFound { .. } => return false }
+    true
+}
 
 /// Gives a stopped or failed agent another account of the same tool. Its conversation stays.
-priv fn ag_set_account(mut _b: AgBoard, _agent_id: u64, _account_id: u64) -> bool { false }
+priv fn ag_set_account(mut b: AgBoard, agent_id: u64, account_id: u64) -> bool {
+    let .Some(i) = ag_find_agent(b, agent_id) else { return false }
+    if ag_is_live(b.agents[i].run) || !ag_account_fits(b, b.agents[i].tool, account_id) { return false }
+    b.agents[i].account_id = account_id
+    true
+}
 
-/// The command that prepares the account's folder and signs in, in a tab.
-priv fn ag_sign_in_launch(_b: AgBoard, _account_id: u64, _accounts_root: str) -> Option<AgLaunch> { .None }
+/// The command that prepares the account's folder and signs in, in a tab. It is safe to run again.
+priv fn ag_sign_in_launch(b: AgBoard, account_id: u64, accounts_root: str) -> Option<AgLaunch> {
+    let .Some(i) = ag_find_account(b, account_id) else { return .None }
+    let .Some(home) = ag_account_home(b, account_id, accounts_root) else { return .None }
+    let tool: AgTool = b.accounts[i].tool
+    let cmd: str = ag_need(tool)
+    cmd.push("ft_home=${ag_quote(home)}; ")
+    cmd.push(AG_SH_ACCOUNT_FOLDER)
+    cmd.push(if tool == .Claude { AG_SH_CLAUDE_SHARE } else { AG_SH_CODEX_SHARE })
+    cmd.push(ag_account_env(tool))
+    cmd.push(if tool == .Claude { "claude auth login --claudeai" } else { "codex login" })
+    cmd.push(" || exit $$?; echo 'Signed in. You can close this tab.'")
+    .Some(AgLaunch { cwd: "/", cmd: cmd })
+}
 
 /// The command that signs out and deletes the account's folder. Shared history is only linked, so it stays.
-priv fn ag_sign_out_launch(_b: AgBoard, _account_id: u64, _accounts_root: str) -> Option<AgLaunch> { .None }
+/// The folder goes even when the tool cannot sign out, because the account is off the board by then.
+priv fn ag_sign_out_launch(b: AgBoard, account_id: u64, accounts_root: str) -> Option<AgLaunch> {
+    let .Some(i) = ag_find_account(b, account_id) else { return .None }
+    let .Some(home) = ag_account_home(b, account_id, accounts_root) else { return .None }
+    let tool: AgTool = b.accounts[i].tool
+    let cmd: str = "ft_root=${ag_quote(accounts_root)}; ft_num=$account_id; ft_home=${ag_quote(home)}; "
+    cmd.push(r#"[ -e "$ft_home" ] || [ -L "$ft_home" ] || exit 0; [ ! -L "$ft_home" ] || { echo "The account folder is a link: $ft_home"; exit 1; }; "#)
+    cmd.push(ag_account_env(tool))
+    cmd.push(if tool == .Claude { "claude auth logout" } else { "codex logout" })
+    cmd.push("; ft_code=$$?; ")
+    cmd.push(AG_SH_DELETE_ACCOUNT)
+    cmd.push(r#"[ "$ft_code" -eq 0 ] || echo "The account folder is deleted, but the sign-out failed."; exit "$ft_code""#)
+    .Some(AgLaunch { cwd: "/", cmd: cmd })
+}

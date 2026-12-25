@@ -135,7 +135,7 @@ test "launch and remove commands" {
     assert !folder.cmd.contains("git ")
     assert folder.cmd.ends_with(r#"export FAST_TERM_STATUS='/h/status/2'; exec claude --settings '/h/it'\''s.json' "$ft_flag" "$ft_id""#)
     let tree: AgLaunch = ag_launch(b, 3, "/h/hooks.json", "/h/status/3", "/h/accounts") ?? fail_launch()
-    assert tree.cmd.starts_with("ft_dir='/h/worktrees/my-app-1/fix-login'; ft_branch='agent/fix-login'; ")
+    assert tree.cmd.contains("ft_dir='/h/worktrees/my-app-1/fix-login'; ft_branch='agent/fix-login'; ")
     assert ag_remove_launch(b, 2) == .None
     let gone: AgLaunch = ag_remove_launch(b, 3) ?? fail_launch()
     assert gone.cwd == "/src/My App"
@@ -158,6 +158,7 @@ test "hook words parse and the hooks are valid JSON" {
     let hooks: std.json.Cursor = std.json.Cursor.new(json).field("hooks")?
     let stop: std.json.Cursor = hooks.field("Stop")?.index(0)?.field("hooks")?.index(0)?
     assert stop.field("command")?.as_str()? == r#"[ -z "$FAST_TERM_STATUS" ] || printf done > "$FAST_TERM_STATUS""#
+    assert hooks.field("PermissionRequest")?.index(0)?.field("hooks")?.index(0)?.field("command")?.as_str()?.contains("printf waiting")
     assert hooks.field("PreToolUse")?.index(0)?.field("matcher")?.as_str()? == "^(?!(AskUserQuestion|ExitPlanMode)$$)"
 }
 
@@ -184,4 +185,76 @@ test "decode fills optional fields and refuses damage" {
     assert ag_decode(small.replace("\"project_id\":4", "\"project_id\":5")) == .None
     assert ag_decode(small.replace("\"id\":9", "\"id\":18446744073709551615")) == .None
     for cut in 0..small.len() { assert ag_decode(small[0..cut]) == .None }
+}
+
+test "accounts are named, used, and removed" {
+    let b: AgBoard = agt_board()
+    let first: u64 = ag_add_account(mut b, .Claude, " ")
+    let work: u64 = ag_add_account(mut b, .Claude, " Work ")
+    let codex: u64 = ag_add_account(mut b, .Codex, "")
+    let third: u64 = ag_add_account(mut b, .Claude, "")
+    assert b.accounts[0].name == "Claude 2"
+    assert b.accounts[1].name == "Work"
+    assert b.accounts[2].name == "Codex 2"
+    assert b.accounts[3].name == "Claude 3"
+    assert ag_set_account(mut b, 2, work)
+    assert !ag_set_account(mut b, 2, codex)
+    assert !ag_set_account(mut b, 2, 999)
+    assert b.agents[0].account_id == work
+    assert !ag_remove_account(mut b, work)
+    let _ = ag_apply(mut b, 2, .Started { mux_id: 7 })
+    assert !ag_set_account(mut b, 2, 0)
+    let _ = ag_apply(mut b, 2, .Exited { ok: false })
+    assert ag_set_account(mut b, 2, 0)
+    assert ag_remove_account(mut b, work)
+    assert !ag_remove_account(mut b, work)
+    assert ag_remove_account(mut b, first)
+    assert ag_remove_account(mut b, third)
+    assert !ag_remove_account(mut b, 0)
+}
+
+test "accounts survive a save, and a lost account falls back to the usual one" {
+    let b: AgBoard = agt_board()
+    let work: u64 = ag_add_account(mut b, .Claude, "Work")
+    assert ag_set_account(mut b, 2, work)
+    b.agents[1].tool = .Codex
+    let text: str = ag_encode(b)
+    assert ag_decode(text) == .Some(b.clone())
+    let _ = b.accounts.remove(0)?
+    let back: AgBoard = ag_decode(ag_encode(b)) ?? AgBoard {}
+    assert back.agents.len() == 3
+    assert back.agents[0].account_id == 0
+    assert ag_decode(text.replace("\"tool\":\"codex\"", "\"tool\":\"other\"")) == .None
+}
+
+test "a launch selects the account, and the usual sign-in changes no variable" {
+    let b: AgBoard = agt_board()
+    let usual: AgLaunch = ag_launch(b, 2, "/h/hooks.json", "/h/status/2", "/h/accounts") ?? fail_launch()
+    assert !usual.cmd.contains("unset ")
+    assert !usual.cmd.contains("export CLAUDE_CONFIG_DIR")
+    let work: u64 = ag_add_account(mut b, .Claude, "Work")
+    assert ag_set_account(mut b, 2, work)
+    let other: AgLaunch = ag_launch(b, 2, "/h/hooks.json", "/h/status/2", "/h/accounts") ?? fail_launch()
+    assert other.cmd.contains("ft_home='/h/accounts/$work'; ")
+    assert other.cmd.contains("export CLAUDE_CONFIG_DIR=")
+    b.agents[1].tool = .Codex
+    let codex: AgLaunch = ag_launch(b, 3, "/h/hooks.json", "/h/status/3", "/h/accounts") ?? fail_launch()
+    assert !codex.cmd.contains("claude")
+    assert !codex.cmd.contains("unset ")
+    // Codex 0.180.0 reported this hash for the `Stop` hook. With another hash it skips the hook.
+    assert codex.cmd.contains("stop:0:0\"={trusted_hash=\"sha256:e420b7dd39298bdde06186c41b8fa41eb16bc5d9cf87c9850ef46789f628b1cf\"}")
+}
+
+test "sign-in and sign-out need a real account and a real root" {
+    let b: AgBoard = agt_board()
+    let work: u64 = ag_add_account(mut b, .Claude, "Work")
+    for root in ["", "/", "accounts", "/x/.."] {
+        assert ag_sign_in_launch(b, work, root) == .None
+        assert ag_sign_out_launch(b, work, root) == .None
+    }
+    assert ag_sign_in_launch(b, 0, "/h/accounts") == .None
+    assert ag_sign_out_launch(b, 0, "/h/accounts") == .None
+    assert ag_sign_out_launch(b, 2, "/h/accounts") == .None
+    assert ag_sign_in_launch(b, work, "/h/accounts") is .Some(_)
+    assert ag_sign_out_launch(b, work, "/h/accounts") is .Some(_)
 }
