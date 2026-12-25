@@ -2,6 +2,17 @@
 /// One agent is one tab. The host owns the `AgBoard`; windows hold a clone for drawing.
 namespace fast_term
 
+priv const AG_SLUG_MAX: u64 = 40
+priv const AG_WIRE_VERSION: u64 = 1
+/// Far above real use, and low enough that `next_id` never overflows after a damaged file.
+priv const AG_ID_LIMIT: u64 = 1_000_000_000_000
+
+/// Creates the worktree `$ft_dir` on `$ft_branch` when it is not there, and goes into it.
+priv const AG_SH_WORKTREE: str = r#"if [ ! -e "$ft_dir/.git" ]; then git worktree prune; if git show-ref -q --verify "refs/heads/$ft_branch"; then git worktree add "$ft_dir" "$ft_branch"; else git worktree add -b "$ft_branch" "$ft_dir"; fi || exit 1; fi; cd "$ft_dir" || exit 1; "#
+
+/// Resumes the session `$ft_id` only when Claude saved it. `find` is here because zsh stops on a glob without a match.
+priv const AG_SH_SESSION: str = r#"ft_flag=--session-id; find "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/" -maxdepth 2 -name "$ft_id.jsonl" 2>/dev/null | grep -q . && ft_flag=--resume; "#
+
 /// What Claude does now, as its hooks report it.
 @derive(Copy, Eq, Show)
 priv enum AgActivity {
@@ -102,46 +113,385 @@ priv fn ag_find_agent(b: AgBoard, agent_id: u64) -> Option<u64> {
 }
 
 /// Returns the id of the agent whose current process is `mux_id`.
-priv fn ag_find_by_mux(_b: AgBoard, _mux_id: u64) -> Option<u64> { .None }
+priv fn ag_find_by_mux(b: AgBoard, mux_id: u64) -> Option<u64> {
+    for a in b.agents {
+        let mux: Option<u64> = match a.run {
+            .Stopped => .None,
+            .Running { mux_id: m, .. } => .Some(m),
+            .Failed { mux_id: m } => .Some(m),
+            .Removing { mux_id: m } => .Some(m),
+        }
+        if mux is .Some(m) && m == mux_id { return .Some(a.id) }
+    }
+    .None
+}
+
+priv fn ag_take_id(mut b: AgBoard) -> u64 {
+    let id: u64 = b.next_id
+    b.next_id += 1
+    id
+}
 
 /// Adds the folder, or returns the id of the project that already has this path.
-priv fn ag_add_project(mut _b: AgBoard, _path: str, _is_git: bool) -> u64 { 0 }
+priv fn ag_add_project(mut b: AgBoard, path: str, is_git: bool) -> u64 {
+    let full: str = std.path.normalize(path)
+    for p in b.projects {
+        if p.path == full { return p.id }
+    }
+    let name: str = std.path.file_name(full) catch { std.NotFound { .. } => full.clone() }
+    let id: u64 = ag_take_id(mut b)
+    b.projects.push(AgProject { id: id, name: name, path: full, is_git: is_git })
+    id
+}
 
 /// Removes a project that has no agents. Never touches the disk.
-priv fn ag_remove_project(mut _b: AgBoard, _project_id: u64) -> bool { false }
+priv fn ag_remove_project(mut b: AgBoard, project_id: u64) -> bool {
+    for a in b.agents {
+        if a.project_id == project_id { return false }
+    }
+    let .Some(i) = ag_find_project(b, project_id) else { return false }
+    let _ = b.projects.remove(i) catch { std.NotFound { .. } => return false }
+    true
+}
+
+/// Lowercase ASCII letters and digits, with one `-` for every other run. Can be empty.
+priv fn ag_slug(name: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let gap: bool = false
+    for i in 0..name.len() {
+        if out.len() >= AG_SLUG_MAX { break }
+        let c: u8 = name.byte(i)
+        let low: u8 = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if (low >= 'a' && low <= 'z') || (low >= '0' && low <= '9') {
+            if gap && out.len() > 0 { out.push_byte('-') }
+            gap = false
+            out.push_byte(low)
+        } else {
+            gap = true
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn ag_name_taken(b: AgBoard, project_id: u64, name: str) -> bool {
+    for a in b.agents {
+        if a.project_id == project_id && a.name == name { return true }
+    }
+    false
+}
+
+priv fn ag_branch_taken(b: AgBoard, project_id: u64, branch: str) -> bool {
+    for a in b.agents {
+        if a.project_id == project_id && a.place is .Worktree { branch: used, .. } && used == branch { return true }
+    }
+    false
+}
+
+priv fn ag_free_name(b: AgBoard, project_id: u64) -> str {
+    let n: u64 = 1
+    while ag_name_taken(b, project_id, "agent-$n") || ag_branch_taken(b, project_id, "agent/agent-$n") { n += 1 }
+    "agent-$n"
+}
+
+/// The slug of `name`, with `-2`, `-3`, ... when another worktree of the project has it.
+priv fn ag_free_slug(b: AgBoard, project_id: u64, name: str) -> str {
+    let base: str = ag_slug(name)
+    if base.is_empty() { return ag_free_name(b, project_id) }
+    let slug: str = base.clone()
+    let n: u64 = 2
+    while ag_branch_taken(b, project_id, "agent/$slug") {
+        slug = "$base-$n"
+        n += 1
+    }
+    slug
+}
 
 /// Adds a stopped agent. An empty name becomes `agent-N`. A worktree goes under `worktree_root`.
 priv fn ag_add_agent(
-    mut _b: AgBoard,
-    _project_id: u64,
-    _name: str,
-    _worktree: bool,
-    _session_id: str,
-    _worktree_root: str,
-) -> Option<u64> { .None }
+    mut b: AgBoard,
+    project_id: u64,
+    name: str,
+    worktree: bool,
+    session_id: str,
+    worktree_root: str,
+) -> Option<u64> {
+    let .Some(pi) = ag_find_project(b, project_id) else { return .None }
+    if worktree && !b.projects[pi].is_git { return .None }
+    let trimmed: str = name.trim()
+    let full: str = if trimmed.is_empty() { ag_free_name(b, project_id) } else { trimmed }
+    let place: AgPlace = if worktree {
+        let slug: str = ag_free_slug(b, project_id, full)
+        let project_slug: str = ag_slug(b.projects[pi].name)
+        let folder: str = if project_slug.is_empty() { "project-$project_id" } else { "$project_slug-$project_id" }
+        .Worktree { dir: std.path.join(std.path.join(worktree_root, folder), slug), branch: "agent/$slug" }
+    } else {
+        .ProjectFolder
+    }
+    let id: u64 = ag_take_id(mut b)
+    b.agents.push(AgAgent { id: id, project_id: project_id, name: full, place: place, session_id: session_id.clone() })
+    .Some(id)
+}
 
 /// Applies one event to one agent. An event that makes no sense in the current state changes nothing.
-priv fn ag_apply(mut _b: AgBoard, _agent_id: u64, _ev: AgEvent) -> AgEffect { .None }
+priv fn ag_apply(mut b: AgBoard, agent_id: u64, ev: AgEvent) -> AgEffect {
+    let .Some(i) = ag_find_agent(b, agent_id) else { return .None }
+    let run: AgRun = b.agents[i].run
+    match ev {
+        .Started { mux_id } => {
+            if run is .Stopped | .Failed(_) {
+                b.agents[i].launched = true
+                b.agents[i].unseen = false
+                b.agents[i].run = .Running { mux_id: mux_id, activity: .Idle }
+            }
+        },
+        .Reported(now) => {
+            if run is .Running { mux_id, activity } && activity != now {
+                let calls: bool = now is .Done | .Waiting
+                b.agents[i].run = .Running { mux_id: mux_id, activity: now }
+                b.agents[i].unseen = calls
+                if calls { return .Notify(now) }
+            }
+        },
+        .Seen => { b.agents[i].unseen = false },
+        .Exited { ok } => {
+            match run {
+                .Running { mux_id, .. } => {
+                    b.agents[i].unseen = false
+                    b.agents[i].run = if ok { .Stopped } else { .Failed { mux_id: mux_id } }
+                },
+                .Removing { mux_id } => {
+                    if ok {
+                        let _ = b.agents.remove(i) catch { std.NotFound { .. } => return .None }
+                        return .Removed
+                    }
+                    b.agents[i].run = .Failed { mux_id: mux_id }
+                },
+                .Stopped => {},
+                .Failed(_) => {},
+            }
+        },
+        .RemoveStarted { mux_id } => {
+            if run is .Stopped | .Failed(_) && b.agents[i].place is .Worktree { .. } {
+                b.agents[i].unseen = false
+                b.agents[i].run = .Removing { mux_id: mux_id }
+            }
+        },
+        .Closed => {
+            b.agents[i].unseen = false
+            b.agents[i].run = .Stopped
+        },
+    }
+    .None
+}
+
+priv fn ag_is_live(run: AgRun) -> bool { run is .Running { .. } | .Removing(_) }
 
 /// Forgets an agent without a worktree to delete. Refuses a running agent.
-priv fn ag_forget_agent(mut _b: AgBoard, _agent_id: u64) -> bool { false }
+priv fn ag_forget_agent(mut b: AgBoard, agent_id: u64) -> bool {
+    let .Some(i) = ag_find_agent(b, agent_id) else { return false }
+    if ag_is_live(b.agents[i].run) { return false }
+    if b.agents[i].launched && b.agents[i].place is .Worktree { .. } { return false }
+    let _ = b.agents.remove(i) catch { std.NotFound { .. } => return false }
+    true
+}
+
+/// One shell word that means exactly `s` in every POSIX shell and in zsh.
+priv fn ag_quote(s: str) -> str {
+    let body: str = s.replace("'", "'\\''")
+    "'$body'"
+}
 
 /// The command that starts or resumes an agent. The first launch creates the worktree in the tab itself.
-priv fn ag_launch(_b: AgBoard, _agent_id: u64, _hooks_path: str, _status_path: str) -> Option<AgLaunch> { .None }
+/// The shell looks at the disk, not at `launched`: a first launch can fail before the worktree or the session exists.
+priv fn ag_launch(b: AgBoard, agent_id: u64, hooks_path: str, status_path: str) -> Option<AgLaunch> {
+    let .Some(i) = ag_find_agent(b, agent_id) else { return .None }
+    if ag_is_live(b.agents[i].run) { return .None }
+    let .Some(pi) = ag_find_project(b, b.agents[i].project_id) else { return .None }
+    let cmd: str = ""
+    if b.agents[i].place is .Worktree { dir, branch } {
+        cmd.push("ft_dir=${ag_quote(dir)}; ft_branch=${ag_quote(branch)}; ")
+        cmd.push(AG_SH_WORKTREE)
+    }
+    cmd.push("ft_id=${ag_quote(b.agents[i].session_id)}; ")
+    cmd.push(AG_SH_SESSION)
+    cmd.push("export FAST_TERM_STATUS=${ag_quote(status_path)}; ")
+    cmd.push("exec claude --settings ${ag_quote(hooks_path)} \"$$ft_flag\" \"$$ft_id\"")
+    .Some(AgLaunch { cwd: b.projects[pi].path.clone(), cmd: cmd })
+}
 
 /// The command that removes the agent's worktree. Git refuses if the worktree has changes.
-priv fn ag_remove_launch(_b: AgBoard, _agent_id: u64) -> Option<AgLaunch> { .None }
+priv fn ag_remove_launch(b: AgBoard, agent_id: u64) -> Option<AgLaunch> {
+    let .Some(i) = ag_find_agent(b, agent_id) else { return .None }
+    if ag_is_live(b.agents[i].run) { return .None }
+    let .Some(pi) = ag_find_project(b, b.agents[i].project_id) else { return .None }
+    let .Worktree { dir, .. } = b.agents[i].place else { return .None }
+    let q: str = ag_quote(dir)
+    .Some(AgLaunch {
+        cwd: b.projects[pi].path.clone(),
+        cmd: "if [ -e $q ]; then git worktree remove $q; else git worktree prune; fi",
+    })
+}
 
 /// The next agent that waits, else the next unseen finished one, after `after` in board order (wraps).
-priv fn ag_next_attention(_b: AgBoard, _after: Option<u64>) -> Option<u64> { .None }
+/// `after` itself comes last, so that it never hides another agent.
+priv fn ag_next_attention(b: AgBoard, after: Option<u64>) -> Option<u64> {
+    let n: u64 = b.agents.len()
+    let start: u64 = 0
+    let others: u64 = n
+    if after is .Some(id) && ag_find_agent(b, id) is .Some(at) {
+        start = at + 1
+        others = n - 1
+    }
+    for k in 0..others {
+        let i: u64 = (start + k) % n
+        if ag_waits(b.agents[i]) { return .Some(b.agents[i].id) }
+    }
+    for k in 0..others {
+        let i: u64 = (start + k) % n
+        if b.agents[i].unseen { return .Some(b.agents[i].id) }
+    }
+    if others < n && (ag_waits(b.agents[start - 1]) || b.agents[start - 1].unseen) { return after }
+    .None
+}
+
+priv fn ag_waits(a: AgAgent) -> bool { a.run is .Running { activity: .Waiting, .. } }
 
 /// Parses the word that a hook wrote. Empty or partial text is `.None`.
-priv fn ag_parse_activity(_word: str) -> Option<AgActivity> { .None }
+priv fn ag_parse_activity(word: str) -> Option<AgActivity> {
+    match word.trim() {
+        "idle" => .Some(.Idle),
+        "working" => .Some(.Working),
+        "waiting" => .Some(.Waiting),
+        "done" => .Some(.Done),
+        _ => .None,
+    }
+}
+
+priv fn ag_hook_entry(matcher: str, word: str) -> str {
+    let match_part: str = if matcher.is_empty() { "" } else { "\"matcher\": \"$matcher\", " }
+    let cmd: str = "[ -z \\\"$$FAST_TERM_STATUS\\\" ] || printf $word > \\\"$$FAST_TERM_STATUS\\\""
+    "    {$match_part\"hooks\": [{\"type\": \"command\", \"command\": \"$cmd\"}]}"
+}
+
+priv fn ag_hook(event: str, matcher: str, word: str) -> str {
+    "    \"$event\": [\n  ${ag_hook_entry(matcher, word)}\n    ]"
+}
 
 /// The Claude settings JSON whose hooks write the activity word to `$FAST_TERM_STATUS`.
-priv fn ag_hooks_json() -> str { "{}" }
+/// Matching hooks run in parallel, so each tool matches one `PreToolUse` entry only.
+priv fn ag_hooks_json() -> str {
+    let hooks: Vec<str> = [
+        ag_hook("SessionStart", "startup|resume|clear|fork", "idle"),
+        ag_hook("UserPromptSubmit", "", "working"),
+        "    \"PreToolUse\": [\n  ${ag_hook_entry("^(?!(AskUserQuestion|ExitPlanMode)$$)", "working")},\n  ${ag_hook_entry("AskUserQuestion|ExitPlanMode", "waiting")}\n    ]",
+        ag_hook("PostToolUse", "", "working"),
+        ag_hook("PostToolUseFailure", "", "working"),
+        ag_hook("Notification", "permission_prompt|elicitation_dialog", "waiting"),
+        ag_hook("Stop", "", "done"),
+        ag_hook("StopFailure", "", "waiting"),
+        ag_hook("Interrupt", "", "idle"),
+    ]
+    let body: str = std.text.join(hooks, ",\n")
+    "{\n  \"hooks\": {\n$body\n  }\n}\n"
+}
 
-priv fn ag_encode(_b: AgBoard) -> str { "" }
+/// The saved form. It has no process state, because a process ends with the app.
+@derive(std.Json)
+priv struct AgWireProject {
+    priv id: u64,
+    priv name: str,
+    priv path: str,
+    priv is_git: bool = false,
+    priv collapsed: bool = false,
+}
+
+@derive(std.Json)
+priv struct AgWireAgent {
+    priv id: u64,
+    priv project_id: u64,
+    priv name: str,
+    priv session_id: str,
+    priv worktree_dir: Option<str>,
+    priv branch: Option<str>,
+    priv launched: bool = false,
+}
+
+@derive(std.Json)
+priv struct AgWireBoard {
+    priv version: u64,
+    priv next_id: u64 = 1,
+    priv projects: Vec<AgWireProject> = [],
+    priv agents: Vec<AgWireAgent> = [],
+}
+
+priv fn ag_encode(b: AgBoard) -> str {
+    let wire: AgWireBoard = AgWireBoard { version: AG_WIRE_VERSION, next_id: b.next_id }
+    for p in b.projects {
+        wire.projects.push(AgWireProject {
+            id: p.id,
+            name: p.name.clone(),
+            path: p.path.clone(),
+            is_git: p.is_git,
+            collapsed: p.collapsed,
+        })
+    }
+    for a in b.agents {
+        let dir: Option<str> = .None
+        let branch: Option<str> = .None
+        if a.place is .Worktree { dir: d, branch: br } {
+            dir = .Some(d.clone())
+            branch = .Some(br.clone())
+        }
+        wire.agents.push(AgWireAgent {
+            id: a.id,
+            project_id: a.project_id,
+            name: a.name.clone(),
+            session_id: a.session_id.clone(),
+            worktree_dir: dir,
+            branch: branch,
+            launched: a.launched,
+        })
+    }
+    std.json.encode(wire)
+}
 
 /// Decodes a saved board. Every agent comes back stopped, because its process ended with the app.
-priv fn ag_decode(_text: str) -> Option<AgBoard> { .None }
+/// Refuses ids that repeat and agents without a project, because the board needs both to be right.
+priv fn ag_decode(text: str) -> Option<AgBoard> {
+    let wire: AgWireBoard = std.json.decode<AgWireBoard>(text) catch { std.json.Bad { .. } => return .None }
+    if wire.version != AG_WIRE_VERSION { return .None }
+    let b: AgBoard = AgBoard { next_id: wire.next_id }
+    let ids: Set<u64> = Set.new()
+    let top: u64 = 0
+    for p in wire.projects {
+        if !ids.insert(p.id) { return .None }
+        top = std.num.max(top, p.id)
+        b.projects.push(AgProject {
+            id: p.id,
+            name: p.name.clone(),
+            path: p.path.clone(),
+            is_git: p.is_git,
+            collapsed: p.collapsed,
+        })
+    }
+    for a in wire.agents {
+        if !ids.insert(a.id) || ag_find_project(b, a.project_id) is .None { return .None }
+        top = std.num.max(top, a.id)
+        let place: AgPlace = .ProjectFolder
+        if a.worktree_dir is .Some(d) {
+            let .Some(br) = a.branch else { return .None }
+            place = .Worktree { dir: d.clone(), branch: br.clone() }
+        }
+        b.agents.push(AgAgent {
+            id: a.id,
+            project_id: a.project_id,
+            name: a.name.clone(),
+            place: place,
+            session_id: a.session_id.clone(),
+            launched: a.launched,
+        })
+    }
+    if std.num.max(top, b.next_id) >= AG_ID_LIMIT { return .None }
+    b.next_id = std.num.max(b.next_id, top + 1)
+    .Some(b)
+}
