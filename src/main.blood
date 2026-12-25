@@ -6089,6 +6089,17 @@ priv fn bt_run_headless_demo(
             bt_exec_split(mut app, win_id, SplitDir.Vertical, mux, now0)
             bt_sync_window_layout(mut app, win_id, mux, now0, true)
         }
+        .Agents | .AgentsEmpty | .AgentsSheet => {
+            for _ in 0u64..4u64 { bt_exec_new_tab(mut app, win_id, mux, now0) }
+            if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+                if parsed.headless_mode != .AgentsEmpty { sb_fill_demo(mut app.wins[wi].model) }
+                let _ = ly_select_tab(mut app.wins[wi].model.ws, 0u64)
+                if parsed.headless_mode is .AgentsSheet {
+                    app.wins[wi].model.overlay = .NewAgent { project_id: 1, name: "fix login", worktree: true }
+                }
+                app.wins[wi].model.dirty = true
+            }
+        }
         .Settings => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 app.wins[wi].model.overlay = BtOverlay.Settings { tab: BtSettingsTab.Appearance }

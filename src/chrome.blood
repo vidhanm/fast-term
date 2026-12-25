@@ -869,6 +869,7 @@ priv struct BarMetrics {
     priv track_height: f32,
     priv actions_width: f32,
     priv compact: bool,
+    priv toggles_sidebar: bool,
 }
 
 priv fn width_known(m: BtWinModel) -> bool {
@@ -878,13 +879,15 @@ priv fn width_known(m: BtWinModel) -> bool {
 priv fn bar_metrics(m: BtWinModel) -> BarMetrics {
     let pill_height: f32 = if m.is_quick { 24.0 } else { 30.0 }
     let compact = width_known(m) && m.win_w < BAR_COMPACT_WIDTH_PT
-    let buttons: f32 = if compact { 1.0 } else { 3.0 }
+    let toggles_sidebar = !compact && sb_available(m)
+    let buttons: f32 = if compact { 1.0 } else if toggles_sidebar { 4.0 } else { 3.0 }
     BarMetrics {
         left_padding: if m.top_inset > 0.0 && !m.is_quick { TRAFFIC_LIGHT_PADDING_PT } else { CH_BAR_PAD_PT },
         pill_height,
         track_height: pill_height + 2.0 * TRACK_PADDING_PT,
         actions_width: pill_height * buttons + 2.0 * TRACK_PADDING_PT,
         compact,
+        toggles_sidebar,
     }
 }
 
@@ -908,11 +911,15 @@ priv fn action_cluster_style(pal: ChPalette) -> ui.Style {
     }
 }
 
-priv fn ch_draw_bar_actions(mut v: ui.View<BtMsg>, pal: ChPalette, bar: BarMetrics) {
+priv fn ch_draw_bar_actions(m: BtWinModel, mut v: ui.View<BtMsg>, pal: ChPalette, bar: BarMetrics) {
     v.row("bt_bar_actions", ui.Box {
         w: .Fixed { pt: bar.actions_width }, h: .Fixed { pt: bar.track_height }, align: .Center,
         pad: ui.Insets.all(TRACK_PADDING_PT), style: v.style(action_cluster_style(pal)),
     }) { mut v =>
+        if bar.toggles_sidebar {
+            let label = if m.sidebar_open { "Hide Sidebar" } else { "Show Sidebar" }
+            ch_bar_button(mut v, "toggle_sidebar", pal, "sidebar.left", label, .ToggleSidebar, bar.pill_height, 13.0)
+        }
         ch_bar_button(mut v, "new_tab", pal, "plus", "New Tab", .NewTab, bar.pill_height, 13.0)
         if !bar.compact {
             ch_bar_button(mut v, "command_palette", pal, "command", "Command Palette", .OpenPalette, bar.pill_height, 13.0)
@@ -921,11 +928,12 @@ priv fn ch_draw_bar_actions(mut v: ui.View<BtMsg>, pal: ChPalette, bar: BarMetri
     }
 }
 
-/// Single-tab title, centered on the window rather than on the space the controls leave.
+/// Title of the active tab, centered on the window rather than on the space the controls leave.
 priv fn draw_bar_title(m: BtWinModel, pal: ChPalette, bar: BarMetrics, mut v: ui.View<BtMsg>) {
     let right_total = CH_BAR_PAD_PT + bar.actions_width
-    let raw_label: str = if m.ws.tabs.len() == 1u64 {
-        bt_tab_label(m, m.ws.tabs[0u64], 0u64)
+    let active = m.ws.active
+    let raw_label: str = if active < m.ws.tabs.len() {
+        bt_tab_label(m, m.ws.tabs[active], active)
     } else {
         dm_DEFAULT_TITLE.clone()
     }
@@ -962,7 +970,9 @@ priv fn shows_split(m: BtWinModel) -> bool {
 }
 
 priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.View<BtMsg>) {
-    let tab_count: u64 = m.ws.tabs.len()
+    let has_sidebar = sb_width(m) > 0.0
+    // The sidebar lists every tab, so the bar then names only the active one.
+    let titled = has_sidebar || m.ws.tabs.len() <= 1u64
     let bar = bar_metrics(m)
     let wrap_st: ui.StyleId = v.style(ui.Style { bg: .Some(ground_fill(m, pal)), clip_children: true })
     let bar_st: ui.StyleId = v.style(ui.Style {
@@ -971,7 +981,7 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
     })
     v.stack("bt_bar_wrap", ui.Box { style: wrap_st, w: .Fill, h: .Fixed { pt: bar_h } }) { mut v =>
         v.row("bt_bar", ui.Box { style: bar_st, w: .Fill, h: .Fill, align: .Center }) { mut v =>
-            if tab_count <= 1u64 {
+            if titled {
                 draw_bar_title(m, pal, bar, mut v)
             } else {
                 bt_draw_tab_strip(m, pal, bar, mut v)
@@ -983,17 +993,17 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
                 })
                 v.decorative()
             }
-            ch_draw_bar_actions(mut v, pal, bar)
+            ch_draw_bar_actions(m, mut v, pal, bar)
         }
         v.col("bt_bar_bottom", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
             v.decorative()
-            if tab_count == 1 {
-                if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
+            if titled && m.ws.active < m.ws.tabs.len() {
+                if tab_progress(m, m.ws.tabs[m.ws.active]) is .Some(prog) {
                     draw_progress_bar(mut v, "bt_bar_prog", progress_track(pal), progress_color(pal, prog.state), prog, m.win_w)
                 }
             }
-            // Split dividers need an edge to land on; a single pane flows into the bar.
-            let line = if shows_split(m) { divider_color(pal) } else { ui.Color.clear() }
+            // Split and sidebar dividers need an edge to land on; a single pane flows into the bar.
+            let line = if has_sidebar || shows_split(m) { divider_color(pal) } else { ui.Color.clear() }
             v.rect("bt_bar_line", ui.Box {
                 h: .Fixed { pt: HAIRLINE_PT }, style: v.style(ui.Style { bg: .Some(line) }),
             })
@@ -2745,6 +2755,8 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
     let bar_h: f32 = bt_chrome_bar_height(m)
     let avail_w: f32 = if std.f32.is_finite(m.win_w) && m.win_w > 0.0 { m.win_w } else { 0.0 }
     let avail_h: f32 = if std.f32.is_finite(m.win_h) && m.win_h > bar_h { m.win_h - bar_h } else { 0.0 }
+    let sidebar_w: f32 = sb_width(m)
+    let ws_w: f32 = std.f32.max(0.0, avail_w - sidebar_w)
     // Translucent regions paint their own ground. Filling the root too would double its opacity.
     let root_background: Option<ui.Color> = if pal.translucent { .None } else { .Some(ch_bg(pal, 1.0)) }
     v.stack("bt_root", ui.Box { style: v.style(ui.Style { bg: root_background, clip_children: true }), w: .Fill, h: .Fill }) { mut v =>
@@ -2752,25 +2764,35 @@ priv fn bt_draw_window(m: BtWinModel, mut v: ui.View<BtMsg>) {
             if bar_h > 0.0 {
                 bt_draw_tab_bar(m, pal, bar_h, mut v)
             }
-            v.stack("bt_ws_stack", ui.Box.fill()) { mut v =>
-                bt_draw_workspace(m, pal, avail_w, avail_h, mut v)
-                if bar_h <= 0.0 && m.ws.tabs.len() == 1 {
-                    if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
-                        draw_progress_bar(mut v, "bt_top_prog", progress_track(pal), progress_color(pal, prog.state), prog, avail_w)
-                    }
-                }
-                if m.bell_flash {
-                    // Red light falls in from the edges and leaves the text underneath readable.
-                    let bell_st: ui.StyleId = v.style(ui.Style {
-                        glass: .Surface,
-                        bg: .Some(ui.Color.clear()),
-                        border: .Some(ch_accent(pal, 0.35)),
-                        glass_rim: .Some(ui.GlassRim {
-                            width: 1.0, glow_spread: 30.0, glow: 0.16, prism: 0.0, sheen: 0.0, corner: 0.0, wash: 0.0,
-                        }),
+            v.row("bt_body", ui.Box.fill()) { mut v =>
+                if sidebar_w > 0.0 {
+                    sb_draw(m, pal, mut v)
+                    v.rect("bt_sidebar_line", ui.Box {
+                        w: .Fixed { pt: BT_DIVIDER_PT }, h: .Fill,
+                        style: v.style(ui.Style { bg: .Some(divider_color(pal)) }),
                     })
-                    v.col("bt_bell_flash", ui.Box { style: bell_st, w: .Fill, h: .Fill }) { mut v =>
-                        v.decorative()
+                    v.decorative()
+                }
+                v.stack("bt_ws_stack", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    bt_draw_workspace(m, pal, ws_w, avail_h, mut v)
+                    if bar_h <= 0.0 && m.ws.tabs.len() == 1 {
+                        if tab_progress(m, m.ws.tabs[0]) is .Some(prog) {
+                            draw_progress_bar(mut v, "bt_top_prog", progress_track(pal), progress_color(pal, prog.state), prog, ws_w)
+                        }
+                    }
+                    if m.bell_flash {
+                        // Red light falls in from the edges and leaves the text underneath readable.
+                        let bell_st: ui.StyleId = v.style(ui.Style {
+                            glass: .Surface,
+                            bg: .Some(ui.Color.clear()),
+                            border: .Some(ch_accent(pal, 0.35)),
+                            glass_rim: .Some(ui.GlassRim {
+                                width: 1.0, glow_spread: 30.0, glow: 0.16, prism: 0.0, sheen: 0.0, corner: 0.0, wash: 0.0,
+                            }),
+                        })
+                        v.col("bt_bell_flash", ui.Box { style: bell_st, w: .Fill, h: .Fill }) { mut v =>
+                            v.decorative()
+                        }
                     }
                 }
             }

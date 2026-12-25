@@ -1,17 +1,456 @@
 /// The project and agent sidebar, and the sheet that names a new agent (`sb_`).
 namespace fast_term
 
-/// Width the sidebar takes from the terminal area. Zero when it is closed or the window is the quick terminal.
-priv fn sb_width(_m: BtWinModel) -> f32 { 0.0 }
+/// Sidebar width with its divider.
+priv const SB_WIDTH_PT: f32 = 232.0
+priv const SB_MIN_WINDOW_PT: f32 = 560.0
+priv const SB_PAD_PT: f32 = 8.0
+priv const SB_ROW_PAD_PT: f32 = 8.0
+/// Less than the leading pad, so that a round button sits as far from the edge as its icon looks.
+priv const SB_ROW_END_PT: f32 = 4.0
+priv const SB_MARK_PT: f32 = 16.0
+priv const SB_GAP_PT: f32 = 8.0
+priv const SB_BUTTON_PT: f32 = 22.0
+/// Text width of a row that shows no button.
+priv const SB_TEXT_PT: f32 =
+    SB_WIDTH_PT - BT_DIVIDER_PT - 2.0 * SB_PAD_PT - SB_ROW_PAD_PT - SB_ROW_END_PT - SB_MARK_PT - SB_GAP_PT
 
-/// Draws the sidebar. The parent row gives it `sb_width(m)` by the full height under the bar.
-priv fn sb_draw(_m: BtWinModel, _pal: ChPalette, mut _v: ui.View<BtMsg>) {}
+/// What a row shows, from the least to the most urgent.
+@derive(Copy, Eq, Show)
+priv enum SbStatus {
+    Stopped,
+    Idle,
+    Removing,
+    Working,
+    Done,
+    Failed,
+    Waiting,
+}
+
+priv fn sb_status(a: AgAgent) -> SbStatus {
+    match a.run {
+        .Stopped => .Stopped,
+        .Failed { .. } => .Failed,
+        .Removing { .. } => .Removing,
+        .Running { activity, .. } => match activity {
+            .Idle => .Idle,
+            .Working => .Working,
+            .Waiting => .Waiting,
+            .Done => if a.unseen { .Done } else { .Idle },
+        },
+    }
+}
+
+priv fn sb_urgency(s: SbStatus) -> u64 {
+    match s {
+        .Stopped => 0,
+        .Idle => 1,
+        .Removing => 2,
+        .Working => 3,
+        .Done => 4,
+        .Failed => 5,
+        .Waiting => 6,
+    }
+}
+
+priv fn sb_project_status(b: AgBoard, project_id: u64) -> Option<SbStatus> {
+    let best: Option<SbStatus> = .None
+    for i in 0..b.agents.len() {
+        if b.agents[i].project_id == project_id {
+            let s = sb_status(b.agents[i])
+            if best is .Some(top) && sb_urgency(top) >= sb_urgency(s) { continue }
+            best = .Some(s)
+        }
+    }
+    best
+}
+
+priv fn sb_status_word(s: SbStatus) -> str {
+    match s {
+        .Stopped => "Stopped",
+        .Idle => "Idle",
+        .Removing => "Removing",
+        .Working => "Working",
+        .Done => "Done",
+        .Failed => "Failed",
+        .Waiting => "Needs you",
+    }
+}
+
+priv fn sb_status_ink(pal: ChPalette, s: SbStatus) -> ui.Color {
+    match s {
+        .Stopped | .Idle | .Removing => ch_muted(pal),
+        .Working => ch_tone_ink(pal, .Info),
+        .Done => ch_tone_ink(pal, .Success),
+        .Failed => ch_tone_ink(pal, .Error),
+        .Waiting => ch_tone_ink(pal, .Warning),
+    }
+}
+
+/// Each status has its own shape, so that colour is never the only signal. The marks do not move:
+/// an animation would redraw the window for as long as an agent works.
+priv fn sb_mark(mut v: ui.View<BtMsg>, pal: ChPalette, s: SbStatus) {
+    v.row("mark", ui.Box {
+        w: .Fixed { pt: SB_MARK_PT }, h: .Fixed { pt: SB_MARK_PT }, align: .Center, justify: .Center,
+    }) { mut v =>
+        v.decorative()
+        let ink = sb_status_ink(pal, s)
+        match s {
+            .Idle => ch_dot(mut v, "dot", 6.0, ink),
+            .Stopped => ch_symbol(mut v, "circle", SB_MARK_PT, 8.0, ink),
+            .Removing => ch_symbol(mut v, "trash", SB_MARK_PT, 11.0, ink),
+            .Working => ch_symbol(mut v, "progress.indicator", SB_MARK_PT, 13.0, ink),
+            .Done => ch_symbol(mut v, "checkmark.circle.fill", SB_MARK_PT, 13.0, ink),
+            .Failed => ch_symbol(mut v, "xmark.octagon.fill", SB_MARK_PT, 13.0, ink),
+            .Waiting => ch_symbol(mut v, "exclamationmark.circle.fill", SB_MARK_PT, 14.0, ink),
+        }
+    }
+}
+
+/// True when this window can show the sidebar, open or closed.
+priv fn sb_available(m: BtWinModel) -> bool {
+    !m.is_quick && width_known(m) && m.win_w >= SB_MIN_WINDOW_PT
+}
+
+/// Width the sidebar and its divider take from the terminal area. Zero when it is closed, or when
+/// the window is too narrow or the quick terminal.
+priv fn sb_width(m: BtWinModel) -> f32 {
+    if m.sidebar_open && sb_available(m) { SB_WIDTH_PT } else { 0.0 }
+}
+
+/// Returns the tab of this window that holds the agent's process.
+priv fn sb_agent_tab(m: BtWinModel, a: AgAgent) -> Option<u64> {
+    let mux_id: u64 = match a.run {
+        .Stopped => return .None,
+        .Running { mux_id, .. } => mux_id,
+        .Failed { mux_id } => mux_id,
+        .Removing { mux_id } => mux_id,
+    }
+    for pi in 0..m.panes.len() {
+        if m.panes[pi].mux_id == mux_id {
+            for ti in 0..m.ws.tabs.len() {
+                if ly_find_pane_in_tab(m.ws.tabs[ti], m.panes[pi].id) is .Some(_) { return .Some(ti) }
+            }
+        }
+    }
+    .None
+}
+
+/// The tabs that belong to no agent, in tab order.
+priv fn sb_terminal_tabs(m: BtWinModel) -> Vec<u64> {
+    let owned = Vec.filled<bool>(m.ws.tabs.len(), false)
+    for i in 0..m.board.agents.len() {
+        if sb_agent_tab(m, m.board.agents[i]) is .Some(ti) { owned[ti] = true }
+    }
+    let out: Vec<u64> = []
+    for ti in 0..owned.len() {
+        if !owned[ti] { out.push(ti) }
+    }
+    out
+}
+
+/// Cuts one line of text to `room` points, because a text box wraps text that is too long.
+priv fn sb_fit(mut v: ui.View<BtMsg>, text: str, font: ui.Font, room: f32, cut: ui.tokens.Cut) -> str {
+    let width = v.measure_text(text, font)
+    if width <= room { return text.clone() }
+    let cells = (text.str_width().to_f32() * std.f32.max(0.0, room) / width).to_u64()
+    let out = ui.tokens.fit(text, cells, cut)
+    while cells > 1 && v.measure_text(out, font) > room {
+        cells -= 1
+        out = ui.tokens.fit(text, cells, cut)
+    }
+    out
+}
+
+priv fn sb_line(
+    mut v: ui.View<BtMsg>,
+    key: str,
+    text: str,
+    size: f32,
+    face: u8,
+    ink: ui.Color,
+    room: f32,
+    cut: ui.tokens.Cut = .Right,
+) {
+    let shown = sb_fit(mut v, text, ui.Font.sized(size, face), room, cut)
+    v.text(key, shown, ch_text_style(mut v, ink, size, face))
+}
+
+priv fn sb_row_box(mut v: ui.View<BtMsg>, pal: ChPalette, height: f32, selection: RowSelection) -> ui.Box {
+    ui.Box {
+        h: .Fixed { pt: height }, align: .Center, gap: SB_GAP_PT,
+        pad: ui.Insets { left: SB_ROW_PAD_PT, top: 0.0, right: SB_ROW_END_PT, bottom: 0.0 },
+        style: v.style(nav_row_style(pal, selection)),
+    }
+}
+
+priv fn sb_button(mut v: ui.View<BtMsg>, key: str, pal: ChPalette, icon: str, label: str, msg: BtMsg, pt: f32 = 11.0) {
+    ch_bar_button(mut v, key, pal, icon, label, msg, SB_BUTTON_PT, pt)
+}
+
+priv fn sb_name(raw: str, fallback: str) -> str {
+    let clean = ch_sanitize_title(raw)
+    if clean.is_empty() { fallback.clone() } else { clean }
+}
+
+priv fn sb_draw_project(m: BtWinModel, pal: ChPalette, p: AgProject, mut v: ui.View<BtMsg>) {
+    let status = sb_project_status(m.board, p.id)
+    let name = sb_name(p.name, "Project")
+    let hovered = v.hover_within(v.scope_id().child("header"))
+    v.row("header", sb_row_box(mut v, pal, 28.0, .Idle)) { mut v =>
+        v.on_click(BtMsg.ToggleProject(p.id))
+        v.describe(0u8, if p.collapsed { "Expand ${name}" } else { "Collapse ${name}" })
+        ch_symbol(mut v, if p.collapsed { "chevron.right" } else { "chevron.down" }, SB_MARK_PT, 9.0, ch_muted(pal))
+        let removable = status is .None && hovered
+        let shows_mark = p.collapsed && status is .Some(_)
+        let room = SB_TEXT_PT - SB_GAP_PT - SB_BUTTON_PT - (if removable || shows_mark { SB_BUTTON_PT + 2.0 } else { 0.0 })
+        v.row("name", ui.Box { align: .Center }) { mut v =>
+            sb_line(mut v, "text", name, 12.5, ui.FACE_SEMIBOLD, ch_quiet(pal), room)
+        }
+        v.row("tail", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+            if removable {
+                sb_button(mut v, "remove", pal, "xmark", "Remove ${name}", .RemoveProject(p.id), 9.0)
+            }
+            if p.collapsed && status is .Some(s) {
+                v.row("status", ui.Box { w: .Fixed { pt: SB_BUTTON_PT }, justify: .Center }) { mut v =>
+                    sb_mark(mut v, pal, s)
+                }
+            }
+            sb_button(mut v, "add", pal, "plus", "New Agent in ${name}", .NewAgent(p.id))
+        }
+    }
+    if p.collapsed { return }
+    for i in 0..m.board.agents.len() {
+        if m.board.agents[i].project_id == p.id { sb_draw_agent(m, pal, m.board.agents[i], mut v) }
+    }
+}
+
+priv fn sb_draw_agent(m: BtWinModel, pal: ChPalette, a: AgAgent, mut v: ui.View<BtMsg>) {
+    let status = sb_status(a)
+    let name = sb_name(a.name, "Agent")
+    let place: str = match a.place {
+        .ProjectFolder => "Project folder",
+        .Worktree { branch, .. } => sb_name(branch, "Worktree"),
+    }
+    let selected = if sb_agent_tab(m, a) is .Some(ti) { ti == m.ws.active } else { false }
+    let hovered = v.hover_within(v.scope_id().index(a.id))
+    let acts = hovered && status != .Removing
+    let room = SB_TEXT_PT - (if acts { SB_GAP_PT + SB_BUTTON_PT } else { 0.0 })
+    v.row_ix(a.id, sb_row_box(mut v, pal, 42.0, if selected { .Selected } else { .Idle })) { mut v =>
+        v.on_click(BtMsg.OpenAgent(a.id))
+        v.describe(ch_selection(selected), "${name}, ${sb_status_word(status)}, ${place}")
+        sb_mark(mut v, pal, status)
+        v.col("text", ui.Box { gap: 2.0 }) { mut v =>
+            let quiet = status is .Stopped || status is .Removing
+            sb_line(mut v, "name", name, 13.0, ui.FACE_MEDIUM, if quiet && !selected { ch_muted(pal) } else { ch_ink(pal) }, room)
+            v.row("detail", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                let left = room
+                // The mark alone says the calm states. These are the ones that ask for a look.
+                if status is .Waiting || status is .Done || status is .Failed || status is .Removing {
+                    let word = sb_status_word(status)
+                    left -= v.measure_text(word, ui.Font.sized(11.0, ui.FACE_SEMIBOLD)) + 6.0
+                    v.text("word", word, ch_text_style(mut v, sb_status_ink(pal, status), 11.0, ui.FACE_SEMIBOLD))
+                }
+                sb_line(mut v, "place", place, 11.0, ui.FACE_REGULAR, ch_muted(pal), left, .Middle)
+            }
+        }
+        if acts {
+            if a.run is .Running { .. } {
+                sb_button(mut v, "stop", pal, "stop.fill", "Stop ${name}", .StopAgent(a.id), 10.0)
+            } else {
+                sb_button(mut v, "remove", pal, "trash", "Remove ${name}", .RemoveAgent(a.id))
+            }
+        }
+    }
+}
+
+priv fn sb_draw_terminals(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    v.row("header", ui.Box {
+        h: .Fixed { pt: 28.0 }, align: .Center,
+        pad: ui.Insets { left: SB_ROW_PAD_PT + SB_MARK_PT + SB_GAP_PT, top: 0.0, right: SB_ROW_END_PT, bottom: 0.0 },
+    }) { mut v =>
+        v.row("name", ui.Box { align: .Center }) { mut v =>
+            v.text("text", "Terminals", ch_text_style(mut v, ch_quiet(pal), 12.5, ui.FACE_SEMIBOLD))
+        }
+        sb_button(mut v, "add", pal, "plus", "New Terminal", .NewTab)
+    }
+    for ti in sb_terminal_tabs(m) {
+        let selected = ti == m.ws.active
+        let hovered = v.hover_within(v.scope_id().index(ti))
+        let label = bt_tab_label(m, m.ws.tabs[ti], ti)
+        v.row_ix(ti, sb_row_box(mut v, pal, 30.0, if selected { .Selected } else { .Idle })) { mut v =>
+            v.on_click(BtMsg.SelectTab(ti))
+            v.describe(ch_selection(selected), label)
+            v.row("mark", ui.Box {
+                w: .Fixed { pt: SB_MARK_PT }, h: .Fixed { pt: SB_MARK_PT }, align: .Center, justify: .Center,
+            }) { mut v =>
+                v.decorative()
+                if m.ws.tabs[ti].unread && !selected {
+                    ch_dot(mut v, "unread", 6.0, ch_accent(pal, 1.0))
+                } else {
+                    ch_symbol(mut v, "terminal", SB_MARK_PT, 11.0, ch_muted(pal))
+                }
+            }
+            v.row("name", ui.Box { align: .Center }) { mut v =>
+                let room = SB_TEXT_PT - (if hovered { SB_GAP_PT + SB_BUTTON_PT } else { 0.0 })
+                sb_line(mut v, "text", label, 13.0, ui.FACE_REGULAR, if selected { ch_ink(pal) } else { ch_quiet(pal) }, room)
+            }
+            if hovered { sb_button(mut v, "close", pal, "xmark", "Close ${label}", .CloseTab(ti), 9.0) }
+        }
+    }
+}
+
+/// Draws the sidebar without its divider: `sb_width(m)` less `BT_DIVIDER_PT`, by the full height under the bar.
+priv fn sb_draw(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    let ground = ch_bg(pal, if pal.translucent { bt_effective_bg_alpha(m.cfg) } else { 1.0 })
+    let has_projects = !m.board.projects.is_empty()
+    v.col("bt_sidebar", ui.Box {
+        w: .Fixed { pt: SB_WIDTH_PT - BT_DIVIDER_PT }, h: .Fill,
+        style: v.style(ui.Style { bg: .Some(tinted(pal, ground, 0.025, 0.03)), clip_children: true }),
+    }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(SB_PAD_PT) }) { mut v =>
+            if !has_projects {
+                v.col("empty", ui.Box { gap: 12.0, align: .Center, pad: ui.Insets.xy(0.0, 24.0) }) { mut v =>
+                    v.text("text", "No projects", ch_text_style(mut v, ch_quiet(pal), 13.0, ui.FACE_MEDIUM))
+                    v.button_box("add_project", "Add project", .Fixed { pt: 120.0 }, .Fixed { pt: 30.0 },
+                        ch_confirm_button(mut v, pal, false), BtMsg.AddProject)
+                }
+            }
+            for i in 0..m.board.projects.len() {
+                v.col_ix(m.board.projects[i].id, ui.Box { gap: 2.0 }) { mut v =>
+                    sb_draw_project(m, pal, m.board.projects[i], mut v)
+                }
+            }
+            v.col("terminals", ui.Box { gap: 2.0 }) { mut v =>
+                sb_draw_terminals(m, pal, mut v)
+            }
+        }
+        if has_projects {
+            ch_hairline_h(mut v, "foot_line", pal, 0.12)
+            v.col("foot", ui.Box { pad: ui.Insets.all(SB_PAD_PT) }) { mut v =>
+                v.row("add_project", sb_row_box(mut v, pal, 32.0, .Idle)) { mut v =>
+                    v.on_click(BtMsg.AddProject)
+                    v.describe(0u8, "Add project")
+                    ch_symbol(mut v, "folder.badge.plus", SB_MARK_PT, 12.0, ch_quiet(pal), true, .Some(ch_ink(pal)))
+                    v.text("label", "Add project", v.style(ui.Style {
+                        font: ui.Font.sized(12.5, ui.FACE_MEDIUM), text_trim: .Cap,
+                        color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)), inherit_hover: true,
+                    }))
+                }
+            }
+        }
+    }
+}
 
 priv fn sb_draw_new_agent(
-    _m: BtWinModel,
-    _pal: ChPalette,
-    _project_id: u64,
-    _name: str,
-    _worktree: bool,
-    mut _v: ui.View<BtMsg>,
-) {}
+    m: BtWinModel,
+    pal: ChPalette,
+    project_id: u64,
+    name: str,
+    worktree: bool,
+    mut v: ui.View<BtMsg>,
+) {
+    let (project, is_git): (str, bool) = if ag_find_project(m.board, project_id) is .Some(i) {
+        (sb_name(m.board.projects[i].name, "project"), m.board.projects[i].is_git)
+    } else {
+        ("project", false)
+    }
+    let card_w = ch_clamp_dim(m.win_w, 360.0)
+    let inner_w = card_w - 40.0
+    v.stack("sb_new_overlay", ch_scrim_box(mut v, pal)) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("shadow", ch_shadow_box(mut v, pal, card_w, .Hug, SHEET_RADIUS_PT)) { mut v =>
+                v.col("card", ui.Box {
+                    style: ch_sheet_style(mut v, pal, SHEET_RADIUS_PT), pad: ui.Insets.all(20.0), gap: 14.0,
+                }) { mut v =>
+                    let heading = "New agent in ${project}"
+                    v.describe_dialog()
+                    v.describe(0u8, heading)
+                    sb_line(mut v, "heading", heading, 16.0, ui.FACE_SEMIBOLD, ch_ink(pal), inner_w)
+                    sb_draw_name_field(mut v, pal, name, inner_w - 28.0)
+                    v.col("options", ch_group_box(mut v, pal)) { mut v =>
+                        if is_git {
+                            ch_settings_toggle(mut v, "worktree", pal, "Own worktree", worktree, .ToggleNewAgentWorktree)
+                        } else {
+                            v.row("worktree", ch_row_box()) { mut v =>
+                                v.text_box("label", "Own worktree", .Fill, .Hug,
+                                    ch_text_style(mut v, ch_muted(pal), 13.0, ui.FACE_REGULAR))
+                                v.text("reason", "Not a Git repository",
+                                    ch_text_style(mut v, ch_muted(pal), 11.5, ui.FACE_REGULAR))
+                            }
+                        }
+                    }
+                    v.row("actions", ui.Box { gap: 8.0, h: .Fixed { pt: 34.0 } }) { mut v =>
+                        v.button_box("cancel", "Cancel", .Fill, .Fill, ch_confirm_button(mut v, pal, false), BtMsg.CloseOverlay)
+                        v.button_box("start", "Start", .Fill, .Fill, ch_confirm_button(mut v, pal, true), BtMsg.StartNewAgent)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Paints the typed name. The host owns the text and feeds the keys.
+priv fn sb_draw_name_field(mut v: ui.View<BtMsg>, pal: ChPalette, name: str, room: f32) {
+    v.row("name", ui.Box {
+        h: .Fixed { pt: 40.0 }, align: .Center, gap: 2.0, pad: ui.Insets.xy(14.0, 0.0),
+        style: v.style(ui.Style {
+            corners: .Squircle, radius: 12.0, clip_children: true,
+            bg: .Some(if pal.is_dark { sheet_well(pal) } else { ch_white(0.9) }),
+            border: .Some(ch_line(pal, if pal.is_dark { 0.4 } else { 0.18 })), border_w: 0.5,
+        }),
+    }) { mut v =>
+        let shown = ch_sanitize_title_bounded(name, 512)
+        // The sanitizer trims the end, but the caret must follow a typed space.
+        if !shown.is_empty() && name.ends_with(" ") { shown.push(" ") }
+        v.describe(0u8, if shown.is_empty() { "Name" } else { "Name, ${shown}" })
+        if !shown.is_empty() {
+            sb_line(mut v, "text", shown, 14.0, ui.FACE_REGULAR, ch_ink(pal), room - 4.0, .Left)
+        }
+        v.rect("caret", ui.Box {
+            w: .Fixed { pt: 2.0 }, h: .Fixed { pt: 18.0 },
+            style: v.style(ui.Style { bg: .Some(ch_accent(pal, 1.0)), corners: .Capsule }),
+        })
+        v.decorative()
+        if shown.is_empty() {
+            v.text("placeholder", "Name", ch_text_style(mut v, ch_muted(pal), 14.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+/// Sample projects and agents in every state, for `--headless-mode agents`. The first tabs become agents.
+priv fn sb_fill_demo(mut m: BtWinModel) {
+    let mux: Vec<u64> = []
+    // The demo panes have no process, so they share the id 0.
+    for i in 0..m.panes.len() {
+        m.panes[i].mux_id = 1000 + i
+        mux.push(m.panes[i].mux_id)
+    }
+    if mux.len() < 3 { return }
+    let b = AgBoard { next_id: 100 }
+    b.projects.push(AgProject { id: 1, name: "fast-term", path: "/work/fast-term", is_git: true })
+    b.projects.push(AgProject { id: 2, name: "website-redesign-for-the-spring-launch", path: "/work/web", is_git: true })
+    b.projects.push(AgProject { id: 3, name: "api", path: "/work/api", is_git: true, collapsed: true })
+    b.projects.push(AgProject { id: 4, name: "notes", path: "/work/notes", is_git: false })
+    let add = [
+        (1u64, "Sidebar", "agent/sidebar", AgRun.Running { mux_id: mux[0], activity: .Working }, false),
+        (1u64, "Host events", "agent/host-events", AgRun.Running { mux_id: mux[1], activity: .Waiting }, true),
+        (1u64, "Release build", "", AgRun.Running { mux_id: mux[2], activity: .Done }, true),
+        (1u64, "Themes", "agent/themes", AgRun.Running { mux_id: 9001, activity: .Done }, false),
+        (2u64, "Rewrite the pricing page and its tests", "agent/rewrite-the-pricing-page-and-its-tests", AgRun.Failed { mux_id: 9002 }, false),
+        (2u64, "Images", "agent/images", AgRun.Stopped, false),
+        (2u64, "Old header", "agent/old-header", AgRun.Removing { mux_id: 9003 }, false),
+        (3u64, "Auth", "agent/auth", AgRun.Running { mux_id: 9004, activity: .Waiting }, true),
+    ]
+    for i in 0..add.len() {
+        let (project_id, name, branch, run, unseen) = add[i]
+        let place: AgPlace = if branch.is_empty() {
+            .ProjectFolder
+        } else {
+            .Worktree { dir: "/work/tree", branch: branch.clone() }
+        }
+        b.agents.push(AgAgent { id: 10 + i, project_id, name: name.clone(), place, session_id: "", run, unseen })
+    }
+    m.board = b
+}

@@ -1,0 +1,194 @@
+/// Sidebar contracts exercised without a native window, PTY, or filesystem.
+namespace fast_term
+
+/// Four tabs. Agent 10 owns the split tab 1 through its second pane, and agent 11 owns tab 2.
+priv fn sbt_model() -> Option<BtWinModel> {
+    let m = cht_model()
+    m.sidebar_open = true
+    m.top_inset = BT_TABBAR_H_PT
+    m.panes.push(cht_pane(m.ws.tabs[0].focused))
+    for i in 1u64..4u64 {
+        let .Some(p) = ly_new_tab(mut m.ws) else { return .None }
+        m.panes.push(cht_pane(p))
+        if i == 1 {
+            let .Some(second) = ly_split(mut m.ws, .Horizontal) else { return .None }
+            m.panes.push(cht_pane(second))
+        }
+    }
+    for i in 0..m.panes.len() { m.panes[i].mux_id = 500 + i }
+    m.board.projects.push(AgProject { id: 1, name: "app", path: "/app", is_git: true })
+    m.board.projects.push(AgProject { id: 2, name: "notes", path: "/notes", is_git: false })
+    let runs = [
+        AgRun.Running { mux_id: 502, activity: .Working },
+        AgRun.Failed { mux_id: 503 },
+        AgRun.Stopped,
+        AgRun.Running { mux_id: 9999, activity: .Waiting },
+    ]
+    for i in 0..runs.len() {
+        m.board.agents.push(AgAgent {
+            id: 10 + i, project_id: 1, name: "a${i}", place: .ProjectFolder, session_id: "", run: runs[i],
+        })
+    }
+    .Some(m)
+}
+
+priv fn sbt_list() -> ui.Id {
+    ui.key("bt_root").child("bt_main").child("bt_body").child("bt_sidebar").child("list")
+}
+
+/// Hovers, draws the hover actions, then clicks the middle of `id`.
+priv fn sbt_hover(mut scene: ui.Scene<BtMsg>, mut m: BtWinModel, mut shell: ui.Window, id: ui.Id) -> bool {
+    let .Some(r) = scene.rect_of(id) else { return false }
+    scene.input_with(mut m, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, bt_draw_window, bt_on_msg)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    true
+}
+
+priv fn sbt_click(mut scene: ui.Scene<BtMsg>, mut m: BtWinModel, mut shell: ui.Window, id: ui.Id) -> Option<BtMsg> {
+    if !sbt_hover(mut scene, mut m, mut shell, id) { return .None }
+    let .Some(r) = scene.rect_of(id) else { return .None }
+    let (x, y) = (r.x + r.w * 0.5, r.y + r.h * 0.5)
+    m.pending_msgs.clear()
+    scene.input_with(mut m, .Down { x, y }, bt_draw_window, bt_on_msg)
+    scene.input_with(mut m, .Up { x, y }, bt_draw_window, bt_on_msg)
+    if m.pending_msgs.len() == 1 { .Some(m.pending_msgs[0]) } else { .None }
+}
+
+test "sidebar width is zero when closed, in the quick terminal and in narrow windows" {
+    let m = cht_model()
+    m.sidebar_open = true
+    assert sb_width(m) == SB_WIDTH_PT
+    m.win_w = SB_MIN_WINDOW_PT
+    assert sb_width(m) == SB_WIDTH_PT
+    m.win_w = SB_MIN_WINDOW_PT - 1.0
+    assert sb_width(m) == 0.0
+    m.win_w = 0.0
+    assert sb_width(m) == 0.0
+    m.win_w = 860.0
+    m.is_quick = true
+    assert sb_width(m) == 0.0
+    m.is_quick = false
+    m.sidebar_open = false
+    assert sb_width(m) == 0.0
+}
+
+test "agents map to the tab that holds their pane, and other tabs are terminals" {
+    let .Some(m) = sbt_model() else { assert false; return }
+    assert sb_agent_tab(m, m.board.agents[0]) == .Some(1)
+    assert sb_agent_tab(m, m.board.agents[1]) == .Some(2)
+    assert sb_agent_tab(m, m.board.agents[2]) is .None
+    assert sb_agent_tab(m, m.board.agents[3]) is .None
+    let rest = sb_terminal_tabs(m)
+    assert rest.len() == 2
+    assert rest[0] == 0
+    assert rest[1] == 3
+}
+
+test "a project reports its most urgent agent, and a seen result is quiet" {
+    let .Some(m) = sbt_model() else { assert false; return }
+    assert sb_project_status(m.board, 1) == .Some(.Waiting)
+    assert sb_project_status(m.board, 2) is .None
+    m.board.agents[3].run = .Running { mux_id: 9999, activity: .Done }
+    m.board.agents[3].unseen = true
+    assert sb_status(m.board.agents[3]) == .Done
+    assert sb_project_status(m.board, 1) == .Some(.Failed)
+    m.board.agents[3].unseen = false
+    assert sb_status(m.board.agents[3]) == .Idle
+}
+
+test "the terminal area starts exactly at the sidebar width and the tab strip returns when it closes" {
+    let .Some(m) = sbt_model() else { assert false; return }
+    let main_id = ui.key("bt_root").child("bt_main")
+    let ws_id = main_id.child("bt_body").child("bt_ws_stack")
+    let bar_id = main_id.child("bt_bar_wrap").child("bt_bar")
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(open) = scene.rect_of(ws_id) else { assert false; return }
+    assert open.x == sb_width(m)
+    assert open.w == m.win_w - sb_width(m)
+    assert scene.rect_of(bar_id.child("bt_tabs")) is .None
+    assert scene.rect_of(bar_id.child("bt_title")) is .Some(_)
+    let toggle = bar_id.child("bt_bar_actions").child("toggle_sidebar")
+    assert sbt_click(mut scene, mut m, mut shell, toggle) == .Some(.ToggleSidebar)
+
+    m.sidebar_open = false
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(closed) = scene.rect_of(ws_id) else { assert false; return }
+    assert closed.x == 0.0
+    assert closed.w == m.win_w
+    assert scene.rect_of(bar_id.child("bt_tabs")) is .Some(_)
+}
+
+test "sidebar rows and their buttons send their own message once" {
+    let .Some(m) = sbt_model() else { assert false; return }
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let app = sbt_list().index(1)
+    let notes = sbt_list().index(2)
+    let terms = sbt_list().child("terminals")
+    assert sbt_click(mut scene, mut m, mut shell, app.child("header")) == .Some(.ToggleProject(1))
+    assert sbt_click(mut scene, mut m, mut shell, app.child("header").child("tail").child("add")) == .Some(.NewAgent(1))
+    assert scene.rect_of(app.child("header").child("tail").child("remove")) is .None
+    assert sbt_click(mut scene, mut m, mut shell, app.index(10)) == .Some(.OpenAgent(10))
+    assert sbt_click(mut scene, mut m, mut shell, app.index(10).child("stop")) == .Some(.StopAgent(10))
+    assert sbt_hover(mut scene, mut m, mut shell, app.index(11))
+    assert sbt_click(mut scene, mut m, mut shell, app.index(11).child("remove")) == .Some(.RemoveAgent(11))
+    assert sbt_hover(mut scene, mut m, mut shell, app.index(12))
+    assert sbt_click(mut scene, mut m, mut shell, app.index(12).child("remove")) == .Some(.RemoveAgent(12))
+    assert sbt_hover(mut scene, mut m, mut shell, notes.child("header"))
+    assert sbt_click(mut scene, mut m, mut shell, notes.child("header").child("tail").child("remove")) == .Some(.RemoveProject(2))
+    assert sbt_click(mut scene, mut m, mut shell, terms.child("header").child("add")) == .Some(.NewTab)
+    assert sbt_click(mut scene, mut m, mut shell, terms.index(0)) == .Some(.SelectTab(0))
+    assert sbt_click(mut scene, mut m, mut shell, terms.index(0).child("close")) == .Some(.CloseTab(0))
+    let foot = ui.key("bt_root").child("bt_main").child("bt_body").child("bt_sidebar").child("foot")
+    assert sbt_click(mut scene, mut m, mut shell, foot.child("add_project")) == .Some(.AddProject)
+}
+
+test "the new agent sheet sends its actions and offers no worktree outside Git" {
+    let .Some(m) = sbt_model() else { assert false; return }
+    let card = ui.key("bt_root").child("sb_new_overlay").child("anchor").child("shadow").child("card")
+    let toggle = card.child("options").child("worktree")
+    m.overlay = .NewAgent { project_id: 1, name: "", worktree: true }
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert sbt_click(mut scene, mut m, mut shell, toggle) == .Some(.ToggleNewAgentWorktree)
+    assert sbt_click(mut scene, mut m, mut shell, card.child("actions").child("cancel")) == .Some(.CloseOverlay)
+    assert sbt_click(mut scene, mut m, mut shell, card.child("actions").child("start")) == .Some(.StartNewAgent)
+    m.overlay = .NewAgent { project_id: 2, name: "x", worktree: false }
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert sbt_click(mut scene, mut m, mut shell, toggle) is .None
+}
+
+test "a list longer than the window scrolls and keeps Add project in place" {
+    let .Some(m) = sbt_model() else { assert false; return }
+    m.win_h = 300.0
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let row = sbt_list().child("terminals").index(3)
+    let foot = ui.key("bt_root").child("bt_main").child("bt_body").child("bt_sidebar").child("foot")
+    let .Some(before) = scene.rect_of(row) else { assert false; return }
+    let .Some(foot_before) = scene.rect_of(foot) else { assert false; return }
+    assert foot_before.y + foot_before.h == m.win_h
+    assert before.y > m.win_h
+    scene.input_with(mut m, .Wheel { x: 100.0, y: 150.0, dy: 2000.0, precise: true }, bt_draw_window, bt_on_msg)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(after) = scene.rect_of(row) else { assert false; return }
+    let .Some(foot_after) = scene.rect_of(foot) else { assert false; return }
+    assert foot_after.y == foot_before.y
+    assert after.y + after.h <= foot_after.y
+    assert after.y < before.y
+}
