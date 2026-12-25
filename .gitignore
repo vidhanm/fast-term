@@ -4,3 +4,5 @@
 .DS_Store
 .audit/
 todo.md
+/.toolchain/
+__pycache__/
