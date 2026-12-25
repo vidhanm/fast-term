@@ -1863,9 +1863,9 @@ priv struct BtWin {
     drag_dir: SplitDir = SplitDir.Horizontal,
     drag_container_start: f32 = 0.0,
     drag_container_span: f32 = 0.0,
-    bar_press_active: bool = false,
+    chrome_press_active: bool = false,
     pane_drag_active: bool = false,
-    last_ptr_in_bar: bool = false,
+    last_ptr_in_chrome: bool = false,
     has_ptr: bool = false,
     pointer_x: f32 = 0.0,
     pointer_y: f32 = 0.0,
@@ -1879,6 +1879,8 @@ priv struct BtWin {
     input_dirty: bool = false,
     has_presented: bool = false,
     last_present_ns: u64 = 0u64,
+    /// When a plain shell last replaced this window's final tab.
+    refilled_ns: u64 = 0u64,
 }
 
 priv struct BtApp {
@@ -1910,6 +1912,12 @@ priv struct BtApp {
     quit_prompted_this_tick: bool = false,
     quitting: bool = false,
     inline_locals: Vec<BtInlineLocal>,
+    board: AgBoard = AgBoard {},
+    /// The board changed since `ah_publish` last ran.
+    board_dirty: bool = false,
+    /// State folder. Empty in demo and headless mode, where agents are off.
+    agent_home: str = "",
+    last_status_poll_ns: u64 = 0u64,
     ev_buf: buf<ui.engine.HostEvent>,
     rx_buf: std.bytes.Bytes,
 }
@@ -2504,6 +2512,9 @@ priv fn bt_remove_pty(mut app: BtApp, mux_id: u64, mux: view BtMux) needs { pty.
     if mux_id == 0u64 {
         return
     }
+    if ag_find_by_mux(app.board, mux_id) is .Some(agent_id) {
+        let _ = ah_apply(mut app, agent_id, .Closed)
+    }
     if bt_mux_is_active(mux) {
         bt_mux_send_cmd(mux, BtMuxCmd.Remove { mux_id })
     } else if bt_find_inline_idx(app.inline_locals.view_of(), mux_id) is .Some(idx) {
@@ -2596,7 +2607,7 @@ priv fn bt_clear_pending_clipboard_if_overlay(mut app: BtApp, wi: u64) {
 priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
     win.dragging = false
     win.drag_split = .None
-    win.bar_press_active = false
+    win.chrome_press_active = false
     if win.pane_drag_active {
         let pi: u64 = 0u64
         while pi < win.model.panes.len() {
@@ -2605,7 +2616,7 @@ priv fn bt_clear_win_pointer_state(mut win: BtWin) needs { ui.WindowHost } {
         }
     }
     win.pane_drag_active = false
-    win.last_ptr_in_bar = false
+    win.last_ptr_in_chrome = false
     if win.last_cursor == .ResizeEW || win.last_cursor == .ResizeNS {
         if win.sh.set_cursor(.Default) {
             win.last_cursor = .Default
@@ -2851,9 +2862,16 @@ priv fn bt_apply_config_all(
 
 priv fn bt_ws_bounds(m: BtWinModel) -> LyRect {
     let bar_h: f32 = bt_chrome_bar_height(m)
-    let w: f32 = std.f32.max(1.0, if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 })
+    let x: f32 = sb_width(m)
+    let w: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_w) { m.win_w } else { 1.0 }) - x)
     let h: f32 = std.f32.max(1.0, (if std.f32.is_finite(m.win_h) { m.win_h } else { 1.0 }) - bar_h)
-    LyRect { x: 0.0, y: bar_h, w, h }
+    LyRect { x, y: bar_h, w, h }
+}
+
+/// True over the top bar or the sidebar, whose pointer events go to the UI scene.
+priv fn bt_in_chrome(m: BtWinModel, px: f32, py: f32) -> bool {
+    let area: LyRect = bt_ws_bounds(m)
+    (area.y > 0.0 && py < area.y) || (area.x > 0.0 && px < area.x)
 }
 
 priv fn bt_sync_native_title(mut win: BtWin) needs { ui.WindowHost } {
@@ -3222,43 +3240,18 @@ priv fn bt_open_window(
     let top_inset: f32 = if is_quick { 0.0 } else { dm_top_inset_pt(app.platform, app.is_headless) }
     let init_bar_h: f32 = if !is_quick && top_inset > 0.0 { BT_TABBAR_H_PT } else { 0.0 }
     let defaults: ui.terminal.CellMetrics = ui.terminal.CellMetrics.default_mono()
-    let win_w: f32 = cols.to_f32() * defaults.cell_w + (defaults.pad_x + app.cfg.padding_x) * 2.0
+    let term_w: f32 = cols.to_f32() * defaults.cell_w + (defaults.pad_x + app.cfg.padding_x) * 2.0
     let win_h: f32 = rows.to_f32() * defaults.cell_h + (defaults.pad_y + app.cfg.padding_y) * 2.0 + init_bar_h
-    let surface_mode: ui.SurfaceMode = if app.is_headless {
-        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
-    } else if is_quick {
-        ui.SurfaceMode.FloatingPanel {
-            start_hidden: true,
-            focus: ui.PanelFocus.NonActivating,
-            min_w_pt: 320.0,
-            min_h_pt: 160.0,
-        }
-    } else {
-        ui.SurfaceMode.Standard {
-            start_hidden: true,
-            unified_toolbar: true,
-            tabbed: true,
-            min_w_pt: 280.0,
-            min_h_pt: 160.0 + init_bar_h,
-        }
-    }
-    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(is_dark), surface_mode)
-    if !sh.is_open() {
-        return .None
-    }
     let (ws, first_pane_id) = ly_workspace_new()
     let win_id: u64 = app.next_win_id
     app.next_win_id += 1u64
     let entries: Vec<BtPaletteEntry> = km_palette_entries_for(app.platform, app.keymap)
     let filtered: Vec<u64> = km_filter_palette(entries.view_of(), "")
-    let scene: ui.Scene<BtMsg> = ui.Scene.open<BtMsg>(1024u64, win_w, win_h)
-    scene.prefer(.Instant)
-    let pending_show: bool = !app.is_headless && !is_quick && (app.platform is ui.terminal.HostPlatform.MacOs)
     let model: BtWinModel = BtWinModel {
         win_id,
         is_quick,
         is_focused: !is_quick,
-        win_w,
+        win_w: term_w,
         win_h,
         top_inset,
         ws: move ws,
@@ -3281,7 +3274,36 @@ priv fn bt_open_window(
         dirty: true,
         pending_msgs: Vec.new<BtMsg>(),
         config_is_default: app.cfg_store.status is BtConfigStatus.Default,
+        board: app.board.clone(),
     }
+    let side_w: f32 = sb_width(model)
+    let win_w: f32 = term_w + side_w
+    model.win_w = win_w
+    let surface_mode: ui.SurfaceMode = if app.is_headless {
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x }
+    } else if is_quick {
+        ui.SurfaceMode.FloatingPanel {
+            start_hidden: true,
+            focus: ui.PanelFocus.NonActivating,
+            min_w_pt: 320.0,
+            min_h_pt: 160.0,
+        }
+    } else {
+        ui.SurfaceMode.Standard {
+            start_hidden: true,
+            unified_toolbar: true,
+            tabbed: true,
+            min_w_pt: 280.0 + side_w,
+            min_h_pt: 160.0 + init_bar_h,
+        }
+    }
+    let sh: ui.Window = ui.Window.open(win_w, win_h, dm_DEFAULT_TITLE, bt_ui_theme_for(is_dark), surface_mode)
+    if !sh.is_open() {
+        return .None
+    }
+    let scene: ui.Scene<BtMsg> = ui.Scene.open<BtMsg>(1024u64, win_w, win_h)
+    scene.prefer(.Instant)
+    let pending_show: bool = !app.is_headless && !is_quick && (app.platform is ui.terminal.HostPlatform.MacOs)
     let win: BtWin = BtWin {
         sh: move sh,
         scene: move scene,
@@ -3302,7 +3324,7 @@ priv fn bt_open_window(
     let _ = bt_bind_window_fonts(mut win, app.cfg, now_ns)
     let metrics: ui.terminal.CellMetrics = bt_measure_metrics(win.sh, app.cfg, win.reg_face, app.is_headless)
     if !app.is_headless && !is_quick {
-        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + metrics.pad_x * 2.0)
+        let want_w_u32: u32 = dm_ceil_u32(cols.to_f32() * metrics.cell_w + metrics.pad_x * 2.0 + side_w)
         let want_h_u32: u32 = dm_ceil_u32(rows.to_f32() * metrics.cell_h + metrics.pad_y * 2.0 + init_bar_h)
         win.sh.set_logical_size(want_w_u32, want_h_u32)
         win.model.win_w = want_w_u32.to_f32()
@@ -3315,8 +3337,8 @@ priv fn bt_open_window(
         )
     }
     bt_apply_glass(mut win, app.cfg, is_dark, theme)
-    let pane_h: f32 = std.f32.max(1.0, win.model.win_h - bt_chrome_bar_height(win.model))
-    let initial_size: vt.GridSize = metrics.grid_for(win.model.win_w, pane_h)
+    let area: LyRect = bt_ws_bounds(win.model)
+    let initial_size: vt.GridSize = metrics.grid_for(area.w, area.h)
     app.wins.push(move win)
     if !bt_spawn_pane(mut app, win_id, first_pane_id, initial_size, cwd, cmd, allow_cwd_fallback, mux, now_ns) {
         let prev_sync: bool = app.hotkey_needs_sync
@@ -3405,7 +3427,12 @@ priv fn bt_close_pane_force(
     }
     let _ = ly_close_pane(mut app.wins[wi].model.ws, pane_id)
     if ly_is_empty(app.wins[wi].model.ws) {
-        bt_close_window_force(mut app, win_id, mux)
+        if ah_keeps_window(app, wi, now_ns) {
+            // `ah_tick` opens a shell here before the next frame.
+            app.wins[wi].model.dirty = true
+        } else {
+            bt_close_window_force(mut app, win_id, mux)
+        }
     } else {
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
     }
@@ -3440,7 +3467,12 @@ priv fn bt_close_tab_force(
         bt_remove_pty(mut app, mid, mux)
     }
     if ly_is_empty(app.wins[wi].model.ws) {
-        bt_close_window_force(mut app, win_id, mux)
+        if ah_keeps_window(app, wi, now_ns) {
+            // `ah_tick` opens a shell here before the next frame.
+            app.wins[wi].model.dirty = true
+        } else {
+            bt_close_window_force(mut app, win_id, mux)
+        }
     } else {
         bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
     }
@@ -4160,19 +4192,32 @@ priv fn bt_clipboard_preview(text: str) -> str {
     }
 }
 
-priv fn bt_palette_append(mut win: BtWin, extra: str) {
+priv fn bt_overlay_takes_text(ov: BtOverlay) -> bool {
+    (ov is .Palette { .. }) || (ov is .NewAgent { .. })
+}
+
+/// Appends the first line of `extra` to `base`, up to `max_bytes` in total.
+priv fn bt_append_line(base: str, extra: str, max_bytes: u64) -> str {
+    let rem: u64 = if base.len() < max_bytes { max_bytes - base.len() } else { 0u64 }
+    std.text.concat(base, bt_sanitize_single_line(extra, rem))
+}
+
+/// Adds typed, pasted or composed text to the overlay's text field.
+priv fn bt_overlay_append(mut win: BtWin, extra: str) {
     let prev: BtOverlay = std.mem.replace(mut win.model.overlay, BtOverlay.None)
     match move prev {
         .Palette { query, .. } => {
-            let rem: u64 = if query.len() < bt_PALETTE_MAX_QUERY_BYTES {
-                bt_PALETTE_MAX_QUERY_BYTES - query.len()
-            } else {
-                0u64
-            }
-            let clean: str = bt_sanitize_single_line(extra, rem)
-            let next_q: str = if clean.len() > 0u64 { std.text.concat(query, clean) } else { move query }
+            let next_q: str = bt_append_line(query, extra, bt_PALETTE_MAX_QUERY_BYTES)
             win.model.palette_filtered = km_filter_palette(win.model.palette_entries.view_of(), next_q)
             win.model.overlay = BtOverlay.Palette { query: move next_q, selected: 0u64 }
+            win.model.dirty = true
+        }
+        .NewAgent { project_id, name, worktree } => {
+            win.model.overlay = BtOverlay.NewAgent {
+                project_id,
+                name: bt_append_line(name, extra, ah_NAME_MAX_BYTES),
+                worktree,
+            }
             win.model.dirty = true
         }
         other => {
@@ -4438,8 +4483,8 @@ priv fn bt_exec_action(
         .Paste => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if app.wins[wi].sh.clipboard_read() is .Some(clip) && clip.len() > 0u64 {
-                    if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
-                        bt_palette_append(mut app.wins[wi], clip)
+                    if bt_overlay_takes_text(app.wins[wi].model.overlay) {
+                        bt_overlay_append(mut app.wins[wi], clip)
                     } else if app.wins[wi].model.overlay is BtOverlay.None {
                         bt_send_focused_input(mut app, win_id, ui.terminal.PaneInput.Paste(clip), mux, now_ns)
                     }
@@ -4460,6 +4505,19 @@ priv fn bt_exec_action(
                         app.wins[wi].model.dirty = true
                     }
                 }
+            }
+        }
+        .ToggleSidebar => ah_handle_msg(mut app, win_id, .ToggleSidebar, mux, now_ns),
+        .NewAgent => {
+            let msg: BtMsg = match ah_current_project(app, win_id) {
+                .Some(id) => .NewAgent(id),
+                .None => .AddProject,
+            }
+            ah_handle_msg(mut app, win_id, msg, mux, now_ns)
+        }
+        .NextAgent => {
+            if ag_next_attention(app.board, ah_active_agent(app, win_id)) is .Some(id) {
+                ah_handle_msg(mut app, win_id, .OpenAgent(id), mux, now_ns)
             }
         }
         .SendText(idx) => {
@@ -4746,7 +4804,7 @@ priv fn bt_handle_msg(
             }
             if kind_opt is .Some(kind) {
                 match kind {
-                    .RemoveAgent(_) => {}
+                    .RemoveAgent(id) => ah_remove_worktree(mut app, win_id, id, mux, now_ns),
                     .ClosePane(raw) => {
                         if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                             if bt_find_pane_by_raw(app.wins[wi].model.panes.view_of(), raw) is .Some(pid) {
@@ -4790,7 +4848,7 @@ priv fn bt_handle_msg(
             }
         }
         .ToggleSidebar | .AddProject | .ToggleProject(_) | .RemoveProject(_) | .NewAgent(_)
-        | .ToggleNewAgentWorktree | .StartNewAgent | .OpenAgent(_) | .StopAgent(_) | .RemoveAgent(_) => {}
+        | .ToggleNewAgentWorktree | .StartNewAgent | .OpenAgent(_) | .StopAgent(_) | .RemoveAgent(_) => ah_handle_msg(mut app, win_id, msg, mux, now_ns),
         .ConfirmCancel => {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
@@ -5014,7 +5072,7 @@ priv fn bt_handle_overlay_event(
                         return
                     }
                     .Paste => {
-                        if app.wins[wi].model.overlay is BtOverlay.Palette { .. } {
+                        if bt_overlay_takes_text(app.wins[wi].model.overlay) {
                             bt_exec_action(mut app, win_id, BtAction.Paste, mux, now_ns)
                             return
                         }
@@ -5097,7 +5155,24 @@ priv fn bt_handle_overlay_event(
                 return
             }
             if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
-                bt_palette_append(mut app.wins[wi], " ")
+                bt_overlay_append(mut app.wins[wi], " ")
+            }
+        } else if app.wins[wi].model.overlay is BtOverlay.NewAgent { .. } {
+            let first_press: bool = (ev.mods & ui.engine.MOD_REPEAT) == 0u32
+            if ev.a == ui.engine.HOST_KEY_ESCAPE {
+                bt_handle_msg(mut app, win_id, BtMsg.CloseOverlay, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_ENTER && first_press {
+                bt_handle_msg(mut app, win_id, BtMsg.StartNewAgent, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_TAB && first_press && no_chord {
+                bt_handle_msg(mut app, win_id, BtMsg.ToggleNewAgentWorktree, mux, now_ns)
+            } else if ev.a == ui.engine.HOST_KEY_BACKSPACE {
+                let prev: BtOverlay = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+                if move prev is .NewAgent { project_id, name, worktree } {
+                    app.wins[wi].model.overlay = BtOverlay.NewAgent { project_id, name: bt_pop_utf8_scalar(name), worktree }
+                    app.wins[wi].model.dirty = true
+                }
+            } else if no_chord && ev.a == ui.engine.HOST_KEY_SPACE {
+                bt_overlay_append(mut app.wins[wi], " ")
             }
         } else if app.wins[wi].model.overlay is BtOverlay.Settings { .. } {
             if ev.a == ui.engine.HOST_KEY_ESCAPE {
@@ -5113,7 +5188,7 @@ priv fn bt_handle_overlay_event(
         }
         return
     }
-    if ev.kind == ui.engine.EV_TEXT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) {
+    if ev.kind == ui.engine.EV_TEXT && bt_overlay_takes_text(app.wins[wi].model.overlay) {
         let mods: vt.KeyMods = ui.terminal.mods_from_host_for(ev.mods, app.platform)
         if !mods.ctrl && !mods.super_key
             && ev.b >= 32i32 && ev.b != 127i32
@@ -5121,12 +5196,12 @@ priv fn bt_handle_overlay_event(
             && !(ev.b >= 0xF700i32 && ev.b <= 0xF8FFi32)
             && ev.b <= 0x10FFFFi32
         {
-            bt_palette_append(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()))
+            bt_overlay_append(mut app.wins[wi], std.text.from_scalar(ev.b.to_u32()))
         }
         return
     }
-    if ev.kind == ui.engine.EV_COMMIT && (app.wins[wi].model.overlay is BtOverlay.Palette { .. }) && ime_text.len() > 0u64 {
-        bt_palette_append(mut app.wins[wi], ime_text)
+    if ev.kind == ui.engine.EV_COMMIT && bt_overlay_takes_text(app.wins[wi].model.overlay) && ime_text.len() > 0u64 {
+        bt_overlay_append(mut app.wins[wi], ime_text)
     }
 }
 
@@ -5300,7 +5375,6 @@ priv fn bt_handle_host_event(
         bt_handle_overlay_event(mut app, win_id, ev, ime_text, mux, now_ns)
         return true
     }
-    let bar_h: f32 = bt_chrome_bar_height(app.wins[wi].model)
     if ev.kind == ui.engine.EV_KEY || ev.kind == ui.engine.EV_TEXT {
         match km_match_event_full(app.keymap, ev, app.platform) {
             .Matched(action) => {
@@ -5351,9 +5425,9 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
-        if bar_h > 0.0 && py < bar_h {
-            app.wins[wi].bar_press_active = true
-            app.wins[wi].last_ptr_in_bar = true
+        if bt_in_chrome(app.wins[wi].model, px, py) {
+            app.wins[wi].chrome_press_active = true
+            app.wins[wi].last_ptr_in_chrome = true
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
@@ -5398,17 +5472,17 @@ priv fn bt_handle_host_event(
             }
             return true
         }
-        let in_bar: bool = bar_h > 0.0 && py < bar_h
-        let bar_pressed: bool = app.wins[wi].bar_press_active
-        if in_bar || bar_pressed || app.wins[wi].last_ptr_in_bar {
-            app.wins[wi].last_ptr_in_bar = in_bar
+        let in_chrome: bool = bt_in_chrome(app.wins[wi].model, px, py)
+        let chrome_pressed: bool = app.wins[wi].chrome_press_active
+        if in_chrome || chrome_pressed || app.wins[wi].last_ptr_in_chrome {
+            app.wins[wi].last_ptr_in_chrome = in_chrome
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
         }
-        if !in_bar && !bar_pressed {
+        if !in_chrome && !chrome_pressed {
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
-                if !app.wins[wi2].bar_press_active && (app.wins[wi2].model.overlay is BtOverlay.None) {
+                if !app.wins[wi2].chrome_press_active && (app.wins[wi2].model.overlay is BtOverlay.None) {
                     let bounds: LyRect = bt_ws_bounds(app.wins[wi2].model)
                     let res: LyLayoutResult = ly_compute_rects(app.wins[wi2].model.ws, bounds, BT_DIVIDER_PT)
                     if bt_hit_pane(res.panes.view_of(), px, py) is .Some(pr) {
@@ -5426,8 +5500,8 @@ priv fn bt_handle_host_event(
         app.wins[wi].has_ptr = true
         app.wins[wi].pointer_x = px
         app.wins[wi].pointer_y = py
-        if app.wins[wi].bar_press_active {
-            app.wins[wi].bar_press_active = false
+        if app.wins[wi].chrome_press_active {
+            app.wins[wi].chrome_press_active = false
             let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
             app.wins[wi].model.dirty = true
             bt_drain_win_msgs(mut app, win_id, mux, now_ns)
@@ -5447,7 +5521,12 @@ priv fn bt_handle_host_event(
     if ev.kind == ui.engine.EV_SCROLL {
         let px: f32 = app.wins[wi].pointer_x
         let py: f32 = app.wins[wi].pointer_y
-        if !app.wins[wi].has_ptr || py >= bar_h {
+        if app.wins[wi].has_ptr && bt_in_chrome(app.wins[wi].model, px, py) {
+            let _ = bt_scene_input(mut app.wins[wi], ev, px, py)
+            app.wins[wi].model.dirty = true
+            bt_drain_win_msgs(mut app, win_id, mux, now_ns)
+            return true
+        } else {
             let bounds: LyRect = bt_ws_bounds(app.wins[wi].model)
             let res: LyLayoutResult = ly_compute_rects(app.wins[wi].model.ws, bounds, BT_DIVIDER_PT)
             let target_opt: Option<LyPaneRect> = if app.wins[wi].has_ptr {
@@ -5479,8 +5558,7 @@ priv fn bt_sync_cursor_and_ime(mut win: BtWin, update_ime: bool) needs { ui.Wind
     if win.dragging {
         want_cursor = if win.drag_dir == .Horizontal { .ResizeEW } else { .ResizeNS }
     } else if win.model.overlay is BtOverlay.None {
-        let bar_h: f32 = bt_chrome_bar_height(win.model)
-        if !(!win.pane_drag_active && win.has_ptr && bar_h > 0.0 && win.pointer_y < bar_h) {
+        if win.pane_drag_active || !win.has_ptr || !bt_in_chrome(win.model, win.pointer_x, win.pointer_y) {
             let bounds: LyRect = bt_ws_bounds(win.model)
             let res: LyLayoutResult = ly_compute_rects(win.model.ws, bounds, BT_DIVIDER_PT)
             let hit_div: Option<LyDivider> = if !win.pane_drag_active && win.has_ptr {
@@ -5798,6 +5876,9 @@ priv fn bt_apply_mux_events(
                             app.wins[wi].model.panes[pi].exit_status = status.clone()
                         }
                     }
+                    if ag_find_by_mux(app.board, mux_id) is .Some(agent_id) {
+                        ah_event(mut app, agent_id, .Exited { ok: exit_status.is_success() })
+                    }
                     if exit_status.is_success() {
                         bt_close_pane_force(mut app, win_id, pane_id, mux, now_ns)
                     } else if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
@@ -5906,6 +5987,9 @@ priv fn bt_compute_wait_ms(app: BtApp, now_ns: u64) -> u64 {
             return 0u64
         }
         wi += 1u64
+    }
+    if ah_any_running(app.board) {
+        wait = dm_clamp_deadline_ms(wait, now_ns, .Some(app.last_status_poll_ns.saturating_add(ah_STATUS_POLL_NS)))
     }
     if !app.cfg_store.path.is_empty() {
         wait = dm_clamp_deadline_ms(wait, now_ns, .Some(app.last_cfg_poll_ns.saturating_add(bt_CONFIG_POLL_NS)))
@@ -6051,6 +6135,7 @@ priv fn bt_run_app_inner(
             return bt_run_headless_demo(mut app, parsed, shot_path, mux, now0)
         }
     }
+    ah_load(mut app)
     let init_cmd: str = app.initial_cmd.clone()
     let init_cwd: str = app.initial_cwd.clone()
     let .Some(first_id) = bt_open_window(mut app, mux, false, parsed.cols, parsed.rows, init_cwd, init_cmd, false, now0) else {
@@ -6124,6 +6209,10 @@ priv fn bt_run_app_inner(
             break
         }
         bt_tick_windows(mut app, mux, post_ns)
+        ah_tick(mut app, mux, post_ns)
+        if app.quitting || app.wins.len() == 0u64 {
+            break
+        }
         if !app.cfg_store.path.is_empty() && dm_elapsed_ns(app.last_cfg_poll_ns, post_ns) >= bt_CONFIG_POLL_NS {
             app.last_cfg_poll_ns = post_ns
             let target_id: u64 = if app.focused_win_id != 0u64 { app.focused_win_id } else { app.wins[0u64].model.win_id }
@@ -6147,6 +6236,7 @@ priv fn bt_run_app_inner(
         bt_reconcile_hotkey_and_liveness(mut app, mux, post_ns)
     }
     bt_close_all(mut app, mux)
+    ah_publish(mut app)
     dm_finish_cmd_exit_code(true, app.initial_cmd_exit_code)
 }
 

@@ -168,7 +168,7 @@ test "km_default has unique chords and km_build applies overrides, unbinds, and 
     let other: ui.terminal.HostPlatform = ui.terminal.HostPlatform.Other
 
     let def_mac: BtKeymap = km_default(mac)
-    assert def_mac.bindings.len() == 48
+    assert def_mac.bindings.len() == 51
     kmt_assert_unique_chords(def_mac.bindings.view_of())
 
     let def_other: BtKeymap = km_default(other)
@@ -602,4 +602,25 @@ test "default keymaps bind close tab, move tab, and equalize splits on both plat
     assert km_find_action_shortcut(other_map.bindings.view_of(), .MoveTabLeft, .Other) == "Ctrl+Shift+PgUp"
     assert km_find_action_shortcut(other_map.bindings.view_of(), .MoveTabRight, .Other) == "Ctrl+Shift+PgDn"
     assert km_find_action_shortcut(other_map.bindings.view_of(), .EqualizeSplits, .Other) == "Ctrl+Alt+="
+}
+
+test "agent actions have macOS chords, names and palette rows" {
+    let km = km_default(.MacOs)
+    let rows = [
+        (KMT_MOD_PRIMARY, 98i32, BtAction.ToggleSidebar, "toggle_sidebar"),
+        (KMT_MOD_PRIMARY | KMT_MOD_SHIFT, 110i32, BtAction.NewAgent, "new_agent"),
+        (KMT_MOD_PRIMARY, 106i32, BtAction.NextAgent, "next_agent"),
+    ]
+    let entries = km_palette_entries_for(.MacOs, km)
+    for i in 0..rows.len() {
+        let texts: Vec<str> = []
+        assert km_match_event(km, kmt_key_ev(rows[i].0, rows[i].1), .MacOs) == .Some(rows[i].2)
+        assert km_parse_action(rows[i].3, mut texts) == .Some(rows[i].2)
+        assert bt_action_name(rows[i].2) == .Some(rows[i].3.clone())
+        let listed = false
+        for k in 0..entries.len() {
+            if entries[k].action == rows[i].2 { listed = true }
+        }
+        assert listed
+    }
 }
