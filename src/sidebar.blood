@@ -11,6 +11,8 @@ priv const SB_ROW_END_PT: f32 = 4.0
 priv const SB_MARK_PT: f32 = 16.0
 priv const SB_GAP_PT: f32 = 8.0
 priv const SB_BUTTON_PT: f32 = 22.0
+/// A shorter place text says nothing.
+priv const SB_MIN_PLACE_PT: f32 = 48.0
 /// Text width of a row that shows no button.
 priv const SB_TEXT_PT: f32 =
     SB_WIDTH_PT - BT_DIVIDER_PT - 2.0 * SB_PAD_PT - SB_ROW_PAD_PT - SB_ROW_END_PT - SB_MARK_PT - SB_GAP_PT
@@ -95,14 +97,15 @@ priv fn sb_mark(mut v: ui.View<BtMsg>, pal: ChPalette, s: SbStatus) {
     }) { mut v =>
         v.decorative()
         let ink = sb_status_ink(pal, s)
+        // The overlay layer would show the mark through an open sheet.
         match s {
             .Idle => ch_dot(mut v, "dot", 6.0, ink),
-            .Stopped => ch_symbol(mut v, "circle", SB_MARK_PT, 8.0, ink),
-            .Removing => ch_symbol(mut v, "trash", SB_MARK_PT, 11.0, ink),
-            .Working => ch_symbol(mut v, "progress.indicator", SB_MARK_PT, 13.0, ink),
-            .Done => ch_symbol(mut v, "checkmark.circle.fill", SB_MARK_PT, 13.0, ink),
-            .Failed => ch_symbol(mut v, "xmark.octagon.fill", SB_MARK_PT, 13.0, ink),
-            .Waiting => ch_symbol(mut v, "exclamationmark.circle.fill", SB_MARK_PT, 14.0, ink),
+            .Stopped => ch_symbol(mut v, "circle", SB_MARK_PT, 8.0, ink, false),
+            .Removing => ch_symbol(mut v, "trash", SB_MARK_PT, 11.0, ink, false),
+            .Working => ch_symbol(mut v, "progress.indicator", SB_MARK_PT, 13.0, ink, false),
+            .Done => ch_symbol(mut v, "checkmark.circle.fill", SB_MARK_PT, 13.0, ink, false),
+            .Failed => ch_symbol(mut v, "xmark.octagon.fill", SB_MARK_PT, 13.0, ink, false),
+            .Waiting => ch_symbol(mut v, "exclamationmark.circle.fill", SB_MARK_PT, 14.0, ink, false),
         }
     }
 }
@@ -235,10 +238,15 @@ priv fn sb_draw_agent(m: BtWinModel, pal: ChPalette, a: AgAgent, mut v: ui.View<
     let selected = if sb_agent_tab(m, a) is .Some(ti) { ti == m.ws.active } else { false }
     let hovered = v.hover_within(v.scope_id().index(a.id))
     let acts = hovered && status != .Removing
-    let room = SB_TEXT_PT - (if acts { SB_GAP_PT + SB_BUTTON_PT } else { 0.0 })
+    let tag = ac_agent_tag(m.board, a)
+    let room = SB_TEXT_PT - (if acts { 2.0 * (SB_GAP_PT + SB_BUTTON_PT) } else { 0.0 })
     v.row_ix(a.id, sb_row_box(mut v, pal, 42.0, if selected { .Selected } else { .Idle })) { mut v =>
         v.on_click(BtMsg.OpenAgent(a.id))
-        v.describe(ch_selection(selected), "${name}, ${sb_status_word(status)}, ${place}")
+        v.describe(ch_selection(selected), if tag.is_empty() {
+            "${name}, ${sb_status_word(status)}, ${place}"
+        } else {
+            "${name}, ${sb_status_word(status)}, ${tag}, ${place}"
+        })
         sb_mark(mut v, pal, status)
         v.col("text", ui.Box { gap: 2.0 }) { mut v =>
             let quiet = status is .Stopped || status is .Removing
@@ -251,10 +259,20 @@ priv fn sb_draw_agent(m: BtWinModel, pal: ChPalette, a: AgAgent, mut v: ui.View<
                     left -= v.measure_text(word, ui.Font.sized(11.0, ui.FACE_SEMIBOLD)) + 6.0
                     v.text("word", word, ch_text_style(mut v, sb_status_ink(pal, status), 11.0, ui.FACE_SEMIBOLD))
                 }
-                sb_line(mut v, "place", place, 11.0, ui.FACE_REGULAR, ch_muted(pal), left, .Middle)
+                if !tag.is_empty() {
+                    let font = ui.Font.sized(11.0, ui.FACE_REGULAR)
+                    let shown = sb_fit(mut v, tag, font, left, .Right)
+                    left -= v.measure_text(shown, font) + 6.0
+                    v.text("tag", shown, ch_text_style(mut v, ch_quiet(pal), 11.0, ui.FACE_REGULAR))
+                }
+                // The place repeats much of the name, so it gives way to the account.
+                if tag.is_empty() || left >= SB_MIN_PLACE_PT {
+                    sb_line(mut v, "place", place, 11.0, ui.FACE_REGULAR, ch_muted(pal), left, .Middle)
+                }
             }
         }
         if acts {
+            sb_button(mut v, "account", pal, "person.crop.circle", "Account for ${name}", .PickAgentAccount(a.id), 12.0)
             if a.run is .Running { .. } {
                 sb_button(mut v, "stop", pal, "stop.fill", "Stop ${name}", .StopAgent(a.id), 10.0)
             } else {
@@ -354,39 +372,25 @@ priv fn sb_draw_new_agent(
     } else {
         ("project", false)
     }
-    let card_w = ch_clamp_dim(m.win_w, 360.0)
-    let inner_w = card_w - 40.0
-    v.stack("sb_new_overlay", ch_scrim_box(mut v, pal)) { mut v =>
-        ch_backdrop(mut v, .CloseOverlay)
-        v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.col("shadow", ch_shadow_box(mut v, pal, card_w, .Hug, SHEET_RADIUS_PT)) { mut v =>
-                v.col("card", ui.Box {
-                    style: ch_sheet_style(mut v, pal, SHEET_RADIUS_PT), pad: ui.Insets.all(20.0), gap: 14.0,
-                }) { mut v =>
-                    let heading = "New agent in ${project}"
-                    v.describe_dialog()
-                    v.describe(0u8, heading)
-                    sb_line(mut v, "heading", heading, 16.0, ui.FACE_SEMIBOLD, ch_ink(pal), inner_w)
-                    sb_draw_name_field(mut v, pal, name, inner_w - 28.0)
-                    v.col("options", ch_group_box(mut v, pal)) { mut v =>
-                        if is_git {
-                            ch_settings_toggle(mut v, "worktree", pal, "Own worktree", draft.worktree, .ToggleNewAgentWorktree)
-                        } else {
-                            v.row("worktree", ch_row_box()) { mut v =>
-                                v.text_box("label", "Own worktree", .Fill, .Hug,
-                                    ch_text_style(mut v, ch_muted(pal), 13.0, ui.FACE_REGULAR))
-                                v.text("reason", "Not a Git repository",
-                                    ch_text_style(mut v, ch_muted(pal), 11.5, ui.FACE_REGULAR))
-                            }
-                        }
-                    }
-                    v.row("actions", ui.Box { gap: 8.0, h: .Fixed { pt: 34.0 } }) { mut v =>
-                        v.button_box("cancel", "Cancel", .Fill, .Fill, ch_confirm_button(mut v, pal, false), BtMsg.CloseOverlay)
-                        v.button_box("start", "Start", .Fill, .Fill, ch_confirm_button(mut v, pal, true), BtMsg.StartNewAgent)
-                    }
+    ac_sheet(m, pal, "sb_new_overlay", "New agent in ${project}", mut v) { mut v =>
+        sb_draw_name_field(mut v, pal, name, ac_sheet_inner_width(m) - 28.0)
+        ac_draw_tool_choice(mut v, pal, draft.tool)
+        if ac_has_accounts(m.board, draft.tool) {
+            ac_draw_choices(m, pal, draft.tool, draft.account_id, .Draft, mut v)
+        }
+        v.col("options", ch_group_box(mut v, pal)) { mut v =>
+            if is_git {
+                ch_settings_toggle(mut v, "worktree", pal, "Own worktree", draft.worktree, .ToggleNewAgentWorktree)
+            } else {
+                v.row("worktree", ch_row_box()) { mut v =>
+                    v.text_box("label", "Own worktree", .Fill, .Hug,
+                        ch_text_style(mut v, ch_muted(pal), 13.0, ui.FACE_REGULAR))
+                    v.text("reason", "Not a Git repository",
+                        ch_text_style(mut v, ch_muted(pal), 11.5, ui.FACE_REGULAR))
                 }
             }
         }
+        ac_sheet_actions(mut v, pal, "Start", .StartNewAgent)
     }
 }
 
@@ -451,5 +455,14 @@ priv fn sb_fill_demo(mut m: BtWinModel) {
         }
         b.agents.push(AgAgent { id: 10 + i, project_id, name: name.clone(), place, session_id: "", run, unseen })
     }
+    b.accounts.push(AgAccount { id: 50, tool: .Claude, name: "Work" })
+    b.accounts.push(AgAccount { id: 51, tool: .Claude, name: "Client: Northwind Trading Company" })
+    b.accounts.push(AgAccount { id: 52, tool: .Codex, name: "Studio" })
+    b.agents[1].account_id = 50
+    b.agents[3].account_id = 51
+    b.agents.push(AgAgent {
+        id: 30, project_id: 1, name: "Benchmarks", place: .Worktree { dir: "/work/tree", branch: "agent/benchmarks" },
+        session_id: "", tool: .Codex, account_id: 52,
+    })
     m.board = b
 }

@@ -62,12 +62,12 @@ priv const UNBLURRED_FILL_ALPHA: f32 = 0.98
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
 
 priv const CH_SETTINGS_TABS: [BtSettingsTab; 6] = [
-    BtSettingsTab.Accounts,
     BtSettingsTab.Appearance,
     BtSettingsTab.Typography,
     BtSettingsTab.Terminal,
     BtSettingsTab.Behavior,
     BtSettingsTab.Keybindings,
+    BtSettingsTab.Accounts,
 ]
 
 @derive(Copy, Eq, Show)
@@ -2394,7 +2394,7 @@ priv fn ch_nav_symbol(tab: BtSettingsTab) -> str {
         .Terminal => "terminal.fill",
         .Behavior => "slider.horizontal.3",
         .Keybindings => "keyboard",
-        .Accounts => "person.2",
+        .Accounts => "person.2.fill",
     }
 }
 

@@ -1,8 +1,239 @@
 /// Account screens: the Accounts settings tab and the two account sheets (`ac_`).
 namespace fast_term
 
-priv fn ac_draw_settings(_m: BtWinModel, _pal: ChPalette, mut _v: ui.View<BtMsg>) {}
+priv const AC_CHOICE_H_PT: f32 = 36.0
+priv const AC_CHECK_PT: f32 = 14.0
+priv const AC_GAP_PT: f32 = 8.0
+priv const AC_SIGN_IN_W_PT: f32 = 68.0
+priv const AC_BUTTON_PT: f32 = 26.0
 
-priv fn ac_draw_new_account(_m: BtWinModel, _pal: ChPalette, _tool: AgTool, _name: str, mut _v: ui.View<BtMsg>) {}
+/// What a click in the account list changes.
+@derive(Copy)
+priv enum AcTarget { Draft, Agent }
 
-priv fn ac_draw_agent_account(_m: BtWinModel, _pal: ChPalette, _agent_id: u64, mut _v: ui.View<BtMsg>) {}
+priv fn ac_tool_name(tool: AgTool) -> str {
+    match tool {
+        .Claude => "Claude",
+        .Codex => "Codex",
+    }
+}
+
+priv fn ac_has_accounts(b: AgBoard, tool: AgTool) -> bool {
+    for i in 0..b.accounts.len() {
+        if b.accounts[i].tool == tool { return true }
+    }
+    false
+}
+
+/// Shows a tool and account in one short text. Empty for Claude with the default account.
+priv fn ac_agent_tag(b: AgBoard, a: AgAgent) -> str {
+    let tag = if a.tool is .Codex { "Codex" } else { "" }
+    if a.account_id != 0 && ag_find_account(b, a.account_id) is .Some(i) {
+        if !tag.is_empty() { tag.push(" · ") }
+        tag.push(sb_name(b.accounts[i].name, "Account"))
+    }
+    tag
+}
+
+priv fn ac_sheet_inner_width(m: BtWinModel) -> f32 { ch_clamp_dim(m.win_w, 360.0) - 40.0 }
+
+/// The small sheet in the middle of the window, with its heading.
+priv fn ac_sheet(
+    m: BtWinModel,
+    pal: ChPalette,
+    key: str,
+    heading: str,
+    mut v: ui.View<BtMsg>,
+    body: (mut ui.View<BtMsg>) -> (),
+) {
+    let inner_w = ac_sheet_inner_width(m)
+    v.stack(key, ch_scrim_box(mut v, pal)) { mut v =>
+        ch_backdrop(mut v, .CloseOverlay)
+        v.col("anchor", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("shadow", ch_shadow_box(mut v, pal, inner_w + 40.0, .Hug, SHEET_RADIUS_PT)) { mut v =>
+                v.col("card", ui.Box {
+                    style: ch_sheet_style(mut v, pal, SHEET_RADIUS_PT), pad: ui.Insets.all(20.0), gap: 14.0,
+                }) { mut v =>
+                    v.describe_dialog()
+                    v.describe(0u8, heading)
+                    sb_line(mut v, "heading", heading, 16.0, ui.FACE_SEMIBOLD, ch_ink(pal), inner_w)
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn ac_sheet_actions(mut v: ui.View<BtMsg>, pal: ChPalette, label: str, msg: BtMsg) {
+    v.row("actions", ui.Box { gap: 8.0, h: .Fixed { pt: 34.0 } }) { mut v =>
+        v.button_box("cancel", "Cancel", .Fill, .Fill, ch_confirm_button(mut v, pal, false), BtMsg.CloseOverlay)
+        v.button_box("start", label, .Fill, .Fill, ch_confirm_button(mut v, pal, true), msg)
+    }
+}
+
+priv fn ac_draw_tool_choice(mut v: ui.View<BtMsg>, pal: ChPalette, chosen: AgTool) {
+    v.row("tool", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, ..segment_track_box(mut v, pal) }) { mut v =>
+        for tool in [AgTool.Claude, AgTool.Codex] {
+            let selected = tool == chosen
+            let name = ac_tool_name(tool)
+            // A second pick of the same tool must not reset the account.
+            v.button_box(name, name, .Fill, .Fill,
+                ch_segment_style(mut v, pal, if selected { .Selected } else { .Idle }),
+                if selected { BtMsg.Noop } else { BtMsg.SetDraftTool(tool) })
+            v.describe(ch_selection(selected), name)
+        }
+    }
+}
+
+/// The default account and the accounts of `tool`. A list too tall for the window takes two columns,
+/// so that the chosen one is in view.
+priv fn ac_draw_choices(
+    m: BtWinModel,
+    pal: ChPalette,
+    tool: AgTool,
+    chosen: u64,
+    target: AcTarget,
+    mut v: ui.View<BtMsg>,
+) {
+    let ids: Vec<u64> = [0]
+    let names: Vec<str> = ["Default"]
+    for i in 0..m.board.accounts.len() {
+        if m.board.accounts[i].tool == tool {
+            ids.push(m.board.accounts[i].id)
+            names.push(sb_name(m.board.accounts[i].name, "Account"))
+        }
+    }
+    // What the rest of the sheet and a margin around it need.
+    let rest_h: f32 = match target { .Draft => 330.0, .Agent => 190.0 }
+    let max_h = std.f32.max(2.0 * AC_CHOICE_H_PT, m.win_h - rest_h)
+    let columns: u64 = if ids.len().to_f32() * AC_CHOICE_H_PT > max_h { 2 } else { 1 }
+    let rows = (ids.len() + columns - 1) / columns
+    let pad: f32 = if columns == 1 { SETTINGS_ROW_PADDING_PT } else { 12.0 }
+    let room = ac_sheet_inner_width(m) / columns.to_f32() - 2.0 * pad - AC_CHECK_PT - AC_GAP_PT
+    let height = std.f32.min(rows.to_f32() * AC_CHOICE_H_PT, max_h)
+    let box = ch_group_box(mut v, pal)
+    v.scroll("accounts", ui.Box { h: .Fixed { pt: height }, ..box }) { mut v =>
+        for row in 0..rows {
+            v.row_ix(row, ui.Box { h: .Fixed { pt: AC_CHOICE_H_PT } }) { mut v =>
+                for col in 0..columns {
+                    let i = row * columns + col
+                    if i >= ids.len() {
+                        v.spacer("rest", .Fill, .Fill)
+                        continue
+                    }
+                    let selected = ids[i] == chosen
+                    v.row_ix(ids[i], ui.Box {
+                        h: .Fill, align: .Center, gap: AC_GAP_PT, pad: ui.Insets.xy(pad, 0.0),
+                        style: v.style(ui.Style {
+                            bg: .Some(if selected { ch_hover(pal) } else { ui.Color.clear() }),
+                            hover_bg: .Some(ch_hover(pal)), pressed_bg: .Some(ch_press(pal)),
+                        }),
+                    }) { mut v =>
+                        v.on_click(match target {
+                            .Draft => BtMsg.SetDraftAccount(ids[i]),
+                            .Agent => BtMsg.SetAgentAccount(ids[i]),
+                        })
+                        v.describe(ch_selection(selected), names[i])
+                        v.row("check", ui.Box { w: .Fixed { pt: AC_CHECK_PT }, h: .Fixed { pt: AC_CHECK_PT } }) { mut v =>
+                            v.decorative()
+                            if selected { ch_symbol(mut v, "checkmark", AC_CHECK_PT, 11.0, ch_accent(pal, 1.0)) }
+                        }
+                        sb_line(mut v, "name", names[i], 13.0, if selected { ui.FACE_MEDIUM } else { ui.FACE_REGULAR },
+                            if selected { ch_ink(pal) } else { ch_quiet(pal) }, room)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn ac_draw_add_row(mut v: ui.View<BtMsg>, pal: ChPalette, tool: AgTool) {
+    v.row("add", ui.Box {
+        h: .Fixed { pt: 44.0 }, align: .Center, gap: AC_GAP_PT, pad: ui.Insets.xy(SETTINGS_ROW_PADDING_PT, 0.0),
+        style: v.style(ui.Style {
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_line(pal, 0.035)), pressed_bg: .Some(ch_hover(pal)),
+        }),
+    }) { mut v =>
+        v.on_click(BtMsg.NewAccount(tool))
+        v.describe(0u8, "Add ${ac_tool_name(tool)} account")
+        ch_symbol(mut v, "plus", AC_CHECK_PT, 11.0, ch_quiet(pal), true, .Some(ch_ink(pal)))
+        v.text("label", "Add account", v.style(ui.Style {
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR), text_trim: .Cap,
+            color: .Some(ch_quiet(pal)), hover_color: .Some(ch_ink(pal)), inherit_hover: true,
+        }))
+    }
+}
+
+priv fn ac_draw_group(m: BtWinModel, pal: ChPalette, tool: AgTool, folder: str, mut v: ui.View<BtMsg>) {
+    let card_w = ch_clamp_dim(m.win_w, 740.0)
+    let side_w: f32 = if card_w >= 560.0 { 188.0 } else { 52.0 }
+    let row_w = card_w - side_w - 48.0 - 2.0 * SETTINGS_ROW_PADDING_PT
+    let room = row_w - AC_SIGN_IN_W_PT - AC_BUTTON_PT - 20.0
+    v.col(ac_tool_name(tool), ui.Box.col(8.0)) { mut v =>
+        ch_section_label(mut v, pal, ac_tool_name(tool))
+        v.col("rows", ch_group_box(mut v, pal)) { mut v =>
+            v.row("default", ch_row_box()) { mut v =>
+                v.text_box("label", "Default", .Fill, .Hug, ch_text_style(mut v, ch_ink(pal), 13.0, ui.FACE_REGULAR))
+                v.text("folder", folder, ch_text_style(mut v, ch_muted(pal), 11.5, ui.FACE_MONO))
+            }
+            for i in 0..m.board.accounts.len() {
+                if m.board.accounts[i].tool != tool { continue }
+                let id = m.board.accounts[i].id
+                let name = sb_name(m.board.accounts[i].name, "Account")
+                v.col_ix(id, ui.Box {}) { mut v =>
+                    ch_inset_divider(mut v, "divider", pal, SETTINGS_ROW_PADDING_PT)
+                    v.row("row", ch_row_box()) { mut v =>
+                        v.row("name", ui.Box { align: .Center }) { mut v =>
+                            sb_line(mut v, "text", name, 13.0, ui.FACE_REGULAR, ch_ink(pal), room)
+                        }
+                        v.button_box("sign_in", "Sign in", .Fixed { pt: AC_SIGN_IN_W_PT }, .Fixed { pt: AC_BUTTON_PT },
+                            v.style(ui.Style {
+                                pad: ui.Insets.zero(), color: .Some(ch_ink(pal)), text_trim: .Cap,
+                                font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
+                                ..convex_pill_style(pal, ch_panel(pal))
+                            }), BtMsg.SignInAccount(id))
+                        v.describe(0u8, "Sign in to ${name}")
+                        ch_bar_button(mut v, "remove", pal, "trash", "Remove ${name}", .RemoveAccount(id), AC_BUTTON_PT, 12.0)
+                    }
+                }
+            }
+            ch_inset_divider(mut v, "before_add", pal, SETTINGS_ROW_PADDING_PT)
+            ac_draw_add_row(mut v, pal, tool)
+        }
+    }
+}
+
+priv fn ac_draw_settings(m: BtWinModel, pal: ChPalette, mut v: ui.View<BtMsg>) {
+    ac_draw_group(m, pal, .Claude, "~/.claude", mut v)
+    ac_draw_group(m, pal, .Codex, "~/.codex", mut v)
+}
+
+priv fn ac_draw_new_account(m: BtWinModel, pal: ChPalette, tool: AgTool, name: str, mut v: ui.View<BtMsg>) {
+    ac_sheet(m, pal, "ac_new_overlay", "New ${ac_tool_name(tool)} account", mut v) { mut v =>
+        sb_draw_name_field(mut v, pal, name, ac_sheet_inner_width(m) - 28.0)
+        ac_sheet_actions(mut v, pal, "Sign in", .StartNewAccount)
+    }
+}
+
+priv fn ac_draw_agent_account(m: BtWinModel, pal: ChPalette, agent_id: u64, mut v: ui.View<BtMsg>) {
+    let found: Option<u64> = .None
+    for i in 0..m.board.agents.len() {
+        if m.board.agents[i].id == agent_id { found = .Some(i) }
+    }
+    let name: str = if found is .Some(i) { sb_name(m.board.agents[i].name, "agent") } else { "agent" }
+    ac_sheet(m, pal, "ac_agent_overlay", "Account for ${name}", mut v) { mut v =>
+        if found is .Some(i) {
+            let tool = m.board.agents[i].tool
+            ac_draw_choices(m, pal, tool, m.board.agents[i].account_id, .Agent, mut v)
+            if !ac_has_accounts(m.board, tool) {
+                v.col("more", ch_group_box(mut v, pal)) { mut v => ac_draw_add_row(mut v, pal, tool) }
+            } else if m.board.agents[i].run is .Running { .. } {
+                v.text_box("restart", "The agent restarts and continues its conversation.", .Fill, .Hug,
+                    ch_text_style(mut v, ch_quiet(pal), 12.0, ui.FACE_REGULAR))
+            }
+        }
+        v.row("actions", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
+            v.button_box("cancel", "Cancel", .Fill, .Fill, ch_confirm_button(mut v, pal, false), BtMsg.CloseOverlay)
+        }
+    }
+}

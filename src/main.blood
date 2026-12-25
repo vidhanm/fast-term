@@ -6100,13 +6100,17 @@ priv fn bt_run_headless_demo(
             bt_exec_split(mut app, win_id, SplitDir.Vertical, mux, now0)
             bt_sync_window_layout(mut app, win_id, mux, now0, true)
         }
-        .Agents | .AgentsEmpty | .AgentsSheet => {
+        .Agents | .AgentsEmpty | .AgentsSheet | .Accounts | .AccountsNew | .AccountsAgent => {
             for _ in 0u64..4u64 { bt_exec_new_tab(mut app, win_id, mux, now0) }
             if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
                 if parsed.headless_mode != .AgentsEmpty { sb_fill_demo(mut app.wins[wi].model) }
                 let _ = ly_select_tab(mut app.wins[wi].model.ws, 0u64)
-                if parsed.headless_mode is .AgentsSheet {
-                    app.wins[wi].model.overlay = .NewAgent { draft: AgDraft { project_id: 1, worktree: true }, name: "fix login" }
+                app.wins[wi].model.overlay = match parsed.headless_mode {
+                    .AgentsSheet => .NewAgent { draft: AgDraft { project_id: 1, worktree: true, account_id: 50 }, name: "fix login" },
+                    .Accounts => .Settings { tab: .Accounts },
+                    .AccountsNew => .NewAccount { tool: .Codex, name: "Personal" },
+                    .AccountsAgent => .AgentAccount { agent_id: 11 },
+                    _ => .None,
                 }
                 app.wins[wi].model.dirty = true
             }

@@ -1,0 +1,143 @@
+/// Account screens exercised without a native window, PTY, or filesystem.
+namespace fast_term
+
+/// The sidebar model with Claude accounts 50 and 51, and Codex account 52.
+priv fn act_model() -> Option<BtWinModel> {
+    let .Some(m) = sbt_model() else { return .None }
+    m.board.accounts.push(AgAccount { id: 50, tool: .Claude, name: "Work" })
+    m.board.accounts.push(AgAccount { id: 52, tool: .Codex, name: "Studio" })
+    m.board.accounts.push(AgAccount { id: 51, tool: .Claude, name: "Client" })
+    .Some(m)
+}
+
+priv fn act_card(overlay: str) -> ui.Id {
+    ui.key("bt_root").child(overlay).child("anchor").child("shadow").child("card")
+}
+
+test "the new agent sheet picks a tool and offers only the accounts of that tool" {
+    let .Some(m) = act_model() else { assert false; return }
+    let card = act_card("sb_new_overlay")
+    let list = card.child("accounts")
+    m.overlay = .NewAgent { draft: AgDraft { project_id: 1, worktree: true }, name: "" }
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert sbt_click(mut scene, mut m, mut shell, card.child("tool").child("Codex")) == .Some(.SetDraftTool(.Codex))
+    assert sbt_click(mut scene, mut m, mut shell, card.child("tool").child("Claude")) == .Some(.Noop)
+    assert sbt_click(mut scene, mut m, mut shell, list.index(0).index(0)) == .Some(.SetDraftAccount(0))
+    assert sbt_click(mut scene, mut m, mut shell, list.index(1).index(50)) == .Some(.SetDraftAccount(50))
+    assert sbt_click(mut scene, mut m, mut shell, list.index(2).index(51)) == .Some(.SetDraftAccount(51))
+    assert scene.rect_of(list.index(3)) is .None
+
+    m.overlay = .NewAgent { draft: AgDraft { project_id: 1, worktree: true, tool: .Codex }, name: "" }
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert sbt_click(mut scene, mut m, mut shell, list.index(1).index(52)) == .Some(.SetDraftAccount(52))
+    assert scene.rect_of(list.index(2)) is .None
+
+    m.board.accounts.clear()
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert scene.rect_of(list) is .None
+}
+
+test "the sheet with many accounts stays inside the window and each account is in reach" {
+    let .Some(m) = act_model() else { assert false; return }
+    m.board.accounts.clear()
+    for i in 1u64..=8u64 { m.board.accounts.push(AgAccount { id: 60 + i, tool: .Claude, name: "Account ${i}" }) }
+    m.overlay = .NewAgent { draft: AgDraft { project_id: 1, worktree: true, account_id: 68 }, name: "" }
+    let card = act_card("sb_new_overlay")
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let .Some(r) = scene.rect_of(card) else { assert false; return }
+    assert r.y >= 0.0
+    assert r.y + r.h <= m.win_h
+    assert sbt_click(mut scene, mut m, mut shell, card.child("accounts").index(0).index(61)) == .Some(.SetDraftAccount(61))
+    assert sbt_click(mut scene, mut m, mut shell, card.child("accounts").index(4).index(68)) == .Some(.SetDraftAccount(68))
+}
+
+test "the Accounts tab signs in, removes and adds accounts" {
+    let .Some(m) = act_model() else { assert false; return }
+    m.overlay = .Settings { tab: .Accounts }
+    let pane = act_card("bt_set_overlay").child("content").child("Accounts")
+    let claude = pane.child("Claude").child("rows")
+    let codex = pane.child("Codex").child("rows")
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert sbt_click(mut scene, mut m, mut shell, claude.child("default")) is .None
+    assert sbt_click(mut scene, mut m, mut shell, claude.index(50).child("row").child("sign_in")) == .Some(.SignInAccount(50))
+    assert sbt_click(mut scene, mut m, mut shell, claude.index(51).child("row").child("remove")) == .Some(.RemoveAccount(51))
+    assert sbt_click(mut scene, mut m, mut shell, claude.child("add")) == .Some(.NewAccount(.Claude))
+    assert scene.rect_of(claude.index(52)) is .None
+    assert sbt_click(mut scene, mut m, mut shell, codex.index(52).child("row").child("sign_in")) == .Some(.SignInAccount(52))
+    assert sbt_click(mut scene, mut m, mut shell, codex.child("add")) == .Some(.NewAccount(.Codex))
+}
+
+test "the new account sheet cancels and signs in" {
+    let .Some(m) = act_model() else { assert false; return }
+    m.overlay = .NewAccount { tool: .Codex, name: "x" }
+    let actions = act_card("ac_new_overlay").child("actions")
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert sbt_click(mut scene, mut m, mut shell, actions.child("cancel")) == .Some(.CloseOverlay)
+    assert sbt_click(mut scene, mut m, mut shell, actions.child("start")) == .Some(.StartNewAccount)
+}
+
+test "the agent account sheet warns of a restart only for a running agent" {
+    let .Some(m) = act_model() else { assert false; return }
+    let card = act_card("ac_agent_overlay")
+    m.overlay = .AgentAccount { agent_id: 10 }
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert scene.rect_of(card.child("restart")) is .Some(_)
+    assert scene.rect_of(card.child("more")) is .None
+    assert sbt_click(mut scene, mut m, mut shell, card.child("accounts").index(2).index(51)) == .Some(.SetAgentAccount(51))
+    assert sbt_click(mut scene, mut m, mut shell, card.child("actions").child("cancel")) == .Some(.CloseOverlay)
+
+    m.overlay = .AgentAccount { agent_id: 12 }
+    m.board.agents[2].tool = .Codex
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert scene.rect_of(card.child("restart")) is .None
+    assert sbt_click(mut scene, mut m, mut shell, card.child("accounts").index(1).index(52)) == .Some(.SetAgentAccount(52))
+
+    m.board.accounts.clear()
+    scene.invalidate()
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    assert sbt_click(mut scene, mut m, mut shell, card.child("more").child("add")) == .Some(.NewAccount(.Codex))
+}
+
+test "an agent row names its tool and account and opens the account sheet" {
+    let .Some(m) = act_model() else { assert false; return }
+    assert ac_agent_tag(m.board, m.board.agents[0]) == ""
+    m.board.agents[0].account_id = 50
+    assert ac_agent_tag(m.board, m.board.agents[0]) == "Work"
+    m.board.agents[1].tool = .Codex
+    assert ac_agent_tag(m.board, m.board.agents[1]) == "Codex"
+    m.board.agents[1].account_id = 52
+    m.board.accounts[1].name = "Stu\u{202E}dio\n"
+    assert ac_agent_tag(m.board, m.board.agents[1]) == "Codex · Studio"
+    let scene = ui.Scene.open<BtMsg>(512, m.win_w, m.win_h)
+    defer scene.close()
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(m, mut shell, ui.OutlineText {}, bt_draw_window)
+    let row = sbt_list().index(1).index(10)
+    assert scene.rect_of(row.child("account")) is .None
+    assert sbt_hover(mut scene, mut m, mut shell, row)
+    assert sbt_click(mut scene, mut m, mut shell, row.child("account")) == .Some(.PickAgentAccount(10))
+}
