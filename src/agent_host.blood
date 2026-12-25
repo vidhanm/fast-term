@@ -1,0 +1,377 @@
+/// Connects the agent board to windows, tabs and PTYs (`ah_`).
+namespace fast_term
+
+priv const ah_STATUS_POLL_NS: u64 = 1_000_000_000u64
+/// A replacement shell that ends sooner than this is not replaced again.
+priv const ah_REFILL_MIN_NS: u64 = 2_000_000_000u64
+priv const ah_NAME_MAX_BYTES: u64 = 64u64
+
+/// Loads the saved board. Demo and headless runs keep agents off.
+priv fn ah_load(mut app: BtApp) needs { std.sys.Env, std.sys.Fs, std.Log } {
+    if app.is_demo || app.is_headless { return }
+    let .Some(home) = agio_home() else { return }
+    if !agio_prepare(home) {
+        std.Log.log(.Warn, "fast-term", "cannot write the state folder", [.Str("path", home)])
+        return
+    }
+    app.board = agio_load(home)
+    app.agent_home = home
+}
+
+/// Saves a changed board and copies it into every window.
+priv fn ah_publish(mut app: BtApp) needs { std.sys.Fs, std.Log } {
+    if !app.board_dirty { return }
+    app.board_dirty = false
+    if app.agent_home.len() > 0 && !agio_save(app.agent_home, app.board) {
+        std.Log.log(.Warn, "fast-term", "cannot save the agent board", [.Str("path", app.agent_home)])
+    }
+    for win in mut app.wins {
+        win.model.board = app.board.clone()
+        win.model.dirty = true
+    }
+}
+
+/// Applies an event to the board and records whether the board changed.
+priv fn ah_apply(mut app: BtApp, agent_id: u64, ev: AgEvent) -> AgEffect {
+    let .Some(i) = ag_find_agent(app.board, agent_id) else { return .None }
+    let run = app.board.agents[i].run
+    let unseen = app.board.agents[i].unseen
+    let launched = app.board.agents[i].launched
+    let effect = ag_apply(mut app.board, agent_id, ev)
+    let same = match ag_find_agent(app.board, agent_id) {
+        .Some(k) => app.board.agents[k].run == run && app.board.agents[k].unseen == unseen
+            && app.board.agents[k].launched == launched,
+        .None => false,
+    }
+    if !same { app.board_dirty = true }
+    effect
+}
+
+/// Applies an event, and tells the user when the agent needs them and is not in front.
+priv fn ah_event(mut app: BtApp, agent_id: u64, ev: AgEvent) needs { ui.desktop.Host, std.Log } {
+    let effect = ah_apply(mut app, agent_id, ev)
+    let .Notify(activity) = effect else { return }
+    if ah_in_front(app, agent_id) {
+        let _ = ah_apply(mut app, agent_id, .Seen)
+        return
+    }
+    let .Some(i) = ag_find_agent(app.board, agent_id) else { return }
+    let name = app.board.agents[i].name.clone()
+    let title = if activity == .Waiting { "$name needs you" } else { "$name is done" }
+    let _ = try {
+        ui.desktop.notify(ui.desktop.Notification { title, body: ah_project_name(app.board, agent_id) })?
+        true
+    } catch {
+        ui.desktop.Error.Unsupported | ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => false
+        ui.desktop.Error.Failed { message } => {
+            std.Log.log(.Warn, "fast-term", "failed to post notification", [.Str("error", message)])
+            false
+        }
+    }
+}
+
+priv fn ah_project_name(b: AgBoard, agent_id: u64) -> str {
+    let .Some(i) = ag_find_agent(b, agent_id) else { return "" }
+    let .Some(p) = ag_find_project(b, b.agents[i].project_id) else { return "" }
+    b.projects[p].name.clone()
+}
+
+priv fn ah_run_mux(run: AgRun) -> Option<u64> {
+    match run {
+        .Stopped => .None,
+        .Running { mux_id, .. } => .Some(mux_id),
+        .Failed { mux_id } => .Some(mux_id),
+        .Removing { mux_id } => .Some(mux_id),
+    }
+}
+
+priv fn ah_any_running(b: AgBoard) -> bool {
+    for i in 0..b.agents.len() {
+        if b.agents[i].run is .Running { .. } { return true }
+    }
+    false
+}
+
+/// Finds the window id and the tab index that hold `mux_id`.
+priv fn ah_find_tab(app: BtApp, mux_id: u64) -> Option<(u64, u64)> {
+    let .Some((win_id, pane)) = bt_find_pane_by_mux(app.wins.view_of(), mux_id) else { return .None }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .None }
+    let .Some(loc) = ly_find_pane(app.wins[wi].model.ws, pane) else { return .None }
+    .Some((win_id, loc.tab_idx))
+}
+
+priv fn ah_agent_tab(app: BtApp, agent_id: u64) -> Option<(u64, u64)> {
+    let .Some(i) = ag_find_agent(app.board, agent_id) else { return .None }
+    let .Some(mux_id) = ah_run_mux(app.board.agents[i].run) else { return .None }
+    ah_find_tab(app, mux_id)
+}
+
+/// True when the agent's tab is the active tab of the focused window.
+priv fn ah_in_front(app: BtApp, agent_id: u64) -> bool {
+    let .Some((win_id, tab)) = ah_agent_tab(app, agent_id) else { return false }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return false }
+    app.wins[wi].model.is_focused && app.wins[wi].model.ws.active == tab
+}
+
+/// The agent whose tab is active in `win_id`.
+priv fn ah_active_agent(app: BtApp, win_id: u64) -> Option<u64> {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .None }
+    for i in 0..app.board.agents.len() {
+        let id = app.board.agents[i].id
+        if ah_agent_tab(app, id) == .Some((win_id, app.wins[wi].model.ws.active)) { return .Some(id) }
+    }
+    .None
+}
+
+/// True when a plain shell must replace the last tab of window `wi`.
+priv fn ah_keeps_window(app: BtApp, wi: u64, now_ns: u64) -> bool {
+    let last = app.wins[wi].refilled_ns
+    !app.quitting && app.agent_home.len() > 0 && app.initial_cmd.is_empty() && app.board.projects.len() > 0
+        && !app.wins[wi].model.is_quick && (last == 0 || dm_elapsed_ns(last, now_ns) >= ah_REFILL_MIN_NS)
+}
+
+/// Runs once per loop, before the frame: replacement shells, status words, seen marks, then publish.
+priv fn ah_tick(mut app: BtApp, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if app.agent_home.is_empty() { return }
+    let empty: Vec<u64> = []
+    for i in 0..app.wins.len() {
+        if ly_is_empty(app.wins[i].model.ws) { empty.push(app.wins[i].model.win_id) }
+    }
+    for win_id in empty {
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) { app.wins[wi].refilled_ns = now_ns }
+        bt_exec_new_tab(mut app, win_id, mux, now_ns)
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi) {
+            if ly_is_empty(app.wins[wi].model.ws) { bt_close_window_force(mut app, win_id, mux) }
+        }
+    }
+    if ah_any_running(app.board) && dm_elapsed_ns(app.last_status_poll_ns, now_ns) >= ah_STATUS_POLL_NS {
+        app.last_status_poll_ns = now_ns
+        for i in 0..app.board.agents.len() {
+            let id = app.board.agents[i].id
+            if app.board.agents[i].run is .Running { activity, .. } {
+                if agio_read_status(app.agent_home, id) is .Some(next) && next != activity {
+                    ah_event(mut app, id, .Reported(next))
+                }
+            }
+        }
+    }
+    for i in 0..app.board.agents.len() {
+        if app.board.agents[i].unseen {
+            let id = app.board.agents[i].id
+            if ah_in_front(app, id) { let _ = ah_apply(mut app, id, .Seen) }
+        }
+    }
+    ah_publish(mut app)
+}
+
+/// Runs `launch` in a new tab titled `title` and returns its PTY id.
+priv fn ah_open_tab(
+    mut app: BtApp,
+    win_id: u64,
+    title: str,
+    launch: AgLaunch,
+    mux: view BtMux,
+    now_ns: u64,
+) -> Option<u64> needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let found = try { std.sys.Fs.exists(launch.cwd)? } catch { std.sys.IoError { .. } => false }
+    if !found {
+        bt_set_toast(mut app, win_id, "Folder not found: ${launch.cwd}", now_ns)
+        return .None
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .None }
+    let .Some(pane) = ly_new_tab(mut app.wins[wi].model.ws) else {
+        bt_set_toast(mut app, win_id, "Too many tabs", now_ns)
+        return .None
+    }
+    let tab = app.wins[wi].model.ws.active
+    let _ = ly_rename_tab(mut app.wins[wi].model.ws, tab, .Some(title.clone()))
+    let bounds = bt_ws_bounds(app.wins[wi].model)
+    let metrics = bt_measure_metrics(app.wins[wi].sh, app.cfg, app.wins[wi].reg_face, app.is_headless)
+    let size = metrics.grid_for(bounds.w, bounds.h)
+    if !bt_spawn_pane(mut app, win_id, pane, size, launch.cwd, launch.cmd, false, mux, now_ns) {
+        if bt_find_win_idx(app.wins.view_of(), win_id) is .Some(wi2) {
+            let _ = ly_close_pane(mut app.wins[wi2].model.ws, pane)
+        }
+        bt_set_toast(mut app, win_id, "Failed to start $title", now_ns)
+        return .None
+    }
+    bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+    let .Some(wi3) = bt_find_win_idx(app.wins.view_of(), win_id) else { return .None }
+    let .Some(pi) = bt_find_pane_idx(app.wins[wi3].model.panes.view_of(), pane) else { return .None }
+    .Some(app.wins[wi3].model.panes[pi].mux_id)
+}
+
+/// Starts or resumes a stopped agent in a new tab.
+priv fn ah_launch(mut app: BtApp, win_id: u64, agent_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(i) = ag_find_agent(app.board, agent_id) else { return }
+    let name = app.board.agents[i].name.clone()
+    let status = agio_status_path(app.agent_home, agent_id)
+    let .Some(launch) = ag_launch(app.board, agent_id, agio_hooks_path(app.agent_home), status) else { return }
+    agio_clear_status(app.agent_home, agent_id)
+    if ah_open_tab(mut app, win_id, name, launch, mux, now_ns) is .Some(mux_id) {
+        ah_event(mut app, agent_id, .Started { mux_id })
+    }
+}
+
+/// Closes the tab that holds `mux_id`, if it is still open.
+priv fn ah_close_tab(mut app: BtApp, mux_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.Log } {
+    if ah_find_tab(app, mux_id) is .Some((win_id, tab)) {
+        bt_close_tab_force(mut app, win_id, tab, mux, now_ns)
+    }
+}
+
+/// Removes a worktree agent: Git runs in a new tab, so its error stays visible when it refuses.
+priv fn ah_remove_worktree(mut app: BtApp, win_id: u64, agent_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(i) = ag_find_agent(app.board, agent_id) else { return }
+    let run = app.board.agents[i].run
+    if (run is .Running { .. }) || (run is .Removing { .. }) { return }
+    let name = app.board.agents[i].name.clone()
+    let _ = ah_apply(mut app, agent_id, .Closed)
+    if ag_remove_launch(app.board, agent_id) is .Some(launch) {
+        if ah_open_tab(mut app, win_id, "Remove $name", launch, mux, now_ns) is .Some(mux_id) {
+            ah_event(mut app, agent_id, .RemoveStarted { mux_id })
+        }
+    }
+    if ah_run_mux(run) is .Some(old) { ah_close_tab(mut app, old, mux, now_ns) }
+}
+
+/// Shows the agent's tab, or starts the agent when it has none.
+priv fn ah_open(mut app: BtApp, win_id: u64, agent_id: u64, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some((target, tab)) = ah_agent_tab(app, agent_id) else {
+        ah_launch(mut app, win_id, agent_id, mux, now_ns)
+        return
+    }
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), target) else { return }
+    let _ = ly_select_tab(mut app.wins[wi].model.ws, tab)
+    if target != win_id {
+        app.wins[wi].sh.set_visible(true)
+        app.wins[wi].visible = true
+        app.focused_win_id = target
+    }
+    let _ = ah_apply(mut app, agent_id, .Seen)
+    bt_sync_window_layout(mut app, target, mux, now_ns, false)
+}
+
+/// Opens an overlay in place of the current one.
+priv fn ah_show(mut app: BtApp, wi: u64, move overlay: BtOverlay) needs { ui.WindowHost } {
+    bt_clear_pending_clipboard_if_overlay(mut app, wi)
+    bt_clear_win_pointer_state(mut app.wins[wi])
+    app.wins[wi].model.overlay = move overlay
+    app.wins[wi].model.dirty = true
+}
+
+priv fn ah_add_project(mut app: BtApp, win_id: u64, now_ns: u64) needs { ui.desktop.Host, std.sys.Fs } {
+    let picked: Result<Option<Vec<str>>, str> = try {
+        .Ok(ui.desktop.open_files(ui.desktop.OpenFileOptions {
+            title: .Some("Add project"),
+            prompt: .Some("Add"),
+            can_choose_files: false,
+            can_choose_directories: true,
+        })?)
+    } catch {
+        ui.desktop.Error.Unsupported => .Err("The folder picker is not available"),
+        ui.desktop.Error.InvalidInput { .. } | ui.desktop.Error.InvalidUrl { .. } => .Err("The folder picker is not available"),
+        ui.desktop.Error.Failed { message } => .Err(message),
+    }
+    match move picked {
+        .Ok(.Some(paths)) => {
+            for path in paths {
+                let _ = ag_add_project(mut app.board, path, agio_is_git(path))
+                app.board_dirty = true
+            }
+        }
+        .Ok(.None) => {}
+        .Err(message) => bt_set_toast(mut app, win_id, message, now_ns),
+    }
+}
+
+/// The project for the new-agent shortcut: that of the active agent, else the first one.
+priv fn ah_current_project(app: BtApp, win_id: u64) -> Option<u64> {
+    if ah_active_agent(app, win_id) is .Some(id) {
+        if ag_find_agent(app.board, id) is .Some(i) { return .Some(app.board.agents[i].project_id) }
+    }
+    if app.board.projects.len() > 0 { .Some(app.board.projects[0].id) } else { .None }
+}
+
+/// Handles the sidebar and agent messages of window `win_id`.
+priv fn ah_handle_msg(mut app: BtApp, win_id: u64, msg: BtMsg, mux: view BtMux, now_ns: u64) needs { ui.WindowHost, ui.desktop.Host, pty.PtySys, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Process, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Some(wi) = bt_find_win_idx(app.wins.view_of(), win_id) else { return }
+    if msg == .ToggleSidebar {
+        app.wins[wi].model.sidebar_open = !app.wins[wi].model.sidebar_open
+        bt_clear_win_pointer_state(mut app.wins[wi])
+        bt_sync_window_layout(mut app, win_id, mux, now_ns, false)
+        return
+    }
+    if app.agent_home.is_empty() {
+        bt_set_toast(mut app, win_id, "Agents are off: the state folder is not available", now_ns)
+        return
+    }
+    match msg {
+        .AddProject => ah_add_project(mut app, win_id, now_ns),
+        .ToggleProject(id) => {
+            if ag_find_project(app.board, id) is .Some(i) {
+                app.board.projects[i].collapsed = !app.board.projects[i].collapsed
+                app.board_dirty = true
+            }
+        }
+        .RemoveProject(id) => {
+            if ag_remove_project(mut app.board, id) {
+                app.board_dirty = true
+            } else {
+                bt_set_toast(mut app, win_id, "Remove the project's agents first", now_ns)
+            }
+        }
+        .NewAgent(project_id) => {
+            if ag_find_project(app.board, project_id) is .Some(i) {
+                let worktree = app.board.projects[i].is_git
+                ah_show(mut app, wi, .NewAgent { project_id, name: "", worktree })
+            }
+        }
+        .ToggleNewAgentWorktree => {
+            let prev = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+            match move prev {
+                .NewAgent { project_id, name, worktree } => {
+                    let is_git = match ag_find_project(app.board, project_id) {
+                        .Some(i) => app.board.projects[i].is_git,
+                        .None => false,
+                    }
+                    app.wins[wi].model.overlay = .NewAgent { project_id, name: name.clone(), worktree: is_git && !worktree }
+                    app.wins[wi].model.dirty = true
+                }
+                other => { app.wins[wi].model.overlay = move other }
+            }
+        }
+        .StartNewAgent => {
+            let prev = std.mem.replace(mut app.wins[wi].model.overlay, BtOverlay.None)
+            app.wins[wi].model.dirty = true
+            if move prev is .NewAgent { project_id, name, worktree } {
+                let root = agio_worktree_root(app.agent_home)
+                let session = agio_new_session_id()
+                if ag_add_agent(mut app.board, project_id, name.trim(), worktree, session, root) is .Some(id) {
+                    app.board_dirty = true
+                    ah_launch(mut app, win_id, id, mux, now_ns)
+                }
+            }
+        }
+        .OpenAgent(id) => ah_open(mut app, win_id, id, mux, now_ns),
+        .StopAgent(id) => {
+            if ag_find_agent(app.board, id) is .Some(i) {
+                if ah_run_mux(app.board.agents[i].run) is .Some(mux_id) { ah_close_tab(mut app, mux_id, mux, now_ns) }
+            }
+        }
+        .RemoveAgent(id) => {
+            let .Some(i) = ag_find_agent(app.board, id) else { return }
+            let run = app.board.agents[i].run
+            if (run is .Running { .. }) || (run is .Removing { .. }) { return }
+            if (app.board.agents[i].place is .Worktree { .. }) && app.board.agents[i].launched {
+                let title = app.board.agents[i].name.clone()
+                ah_show(mut app, wi, .Confirm { kind: .RemoveAgent(id), running_count: 0, title })
+                return
+            }
+            let _ = ah_apply(mut app, id, .Closed)
+            if ag_forget_agent(mut app.board, id) { app.board_dirty = true }
+            if ah_run_mux(run) is .Some(old) { ah_close_tab(mut app, old, mux, now_ns) }
+        }
+        _ => {}
+    }
+}

@@ -1,0 +1,187 @@
+/// Unit tests for `agents.blood`: ids, slugs, the run state machine, shell commands, hooks and the saved form.
+namespace fast_term
+
+priv const AGT_ROOT: str = "/h/worktrees"
+
+/// Project 1 with one folder agent (id 2) and two worktree agents (ids 3 and 4) that share a name.
+priv fn agt_board() -> AgBoard {
+    let b: AgBoard = AgBoard {}
+    let p: u64 = ag_add_project(mut b, "/src/My App/", true)
+    let _ = ag_add_agent(mut b, p, "chat", false, "s-2", AGT_ROOT)
+    let _ = ag_add_agent(mut b, p, "Fix login!", true, "s-3", AGT_ROOT)
+    let _ = ag_add_agent(mut b, p, "fix  LOGIN", true, "s-4", AGT_ROOT)
+    b
+}
+
+test "projects are unique by path and named by their folder" {
+    let b: AgBoard = agt_board()
+    assert b.projects[0].name == "My App"
+    assert b.projects[0].path == "/src/My App"
+    assert ag_add_project(mut b, "/src/My App", true) == 1
+    assert b.projects.len() == 1
+    assert !ag_remove_project(mut b, 1)
+    let other: u64 = ag_add_project(mut b, "/src/other", false)
+    assert ag_add_agent(mut b, other, "x", true, "s", AGT_ROOT) == .None
+    assert ag_remove_project(mut b, other)
+    assert !ag_remove_project(mut b, other)
+}
+
+test "worktree slugs are safe and unique" {
+    let b: AgBoard = agt_board()
+    assert b.agents[1].place == .Worktree { dir: "/h/worktrees/my-app-1/fix-login", branch: "agent/fix-login" }
+    assert b.agents[2].place == .Worktree { dir: "/h/worktrees/my-app-1/fix-login-2", branch: "agent/fix-login-2" }
+    assert ag_slug("--; rm -rf $$HOME/..") == "rm-rf-home"
+    assert ag_slug("日本") == ""
+    let _ = ag_add_agent(mut b, 1, "  ", true, "s", AGT_ROOT)
+    let _ = ag_add_agent(mut b, 1, "日本", true, "s", AGT_ROOT)
+    let _ = ag_add_agent(mut b, 1, "", false, "s", AGT_ROOT)
+    assert b.agents[3].name == "agent-1"
+    assert b.agents[4].name == "日本"
+    assert b.agents[4].place == .Worktree { dir: "/h/worktrees/my-app-1/agent-2", branch: "agent/agent-2" }
+    assert b.agents[5].name == "agent-3"
+    assert ag_add_agent(mut b, 99, "x", false, "s", AGT_ROOT) == .None
+}
+
+test "reports notify once and mark the agent unseen" {
+    let b: AgBoard = agt_board()
+    assert ag_apply(mut b, 2, .Reported(.Done)) == .None
+    assert b.agents[0].run == .Stopped
+    assert ag_apply(mut b, 2, .Started { mux_id: 7 }) == .None
+    assert b.agents[0].launched
+    assert b.agents[0].run == .Running { mux_id: 7, activity: .Idle }
+    assert ag_find_by_mux(b, 7) == .Some(2)
+    assert ag_find_by_mux(b, 8) == .None
+    assert ag_apply(mut b, 2, .Reported(.Working)) == .None
+    assert ag_apply(mut b, 2, .Reported(.Waiting)) == .Notify(.Waiting)
+    assert b.agents[0].unseen
+    assert ag_apply(mut b, 2, .Seen) == .None
+    assert !b.agents[0].unseen
+    assert ag_apply(mut b, 2, .Reported(.Waiting)) == .None
+    assert !b.agents[0].unseen
+    assert ag_apply(mut b, 2, .Reported(.Done)) == .Notify(.Done)
+    assert ag_apply(mut b, 2, .Reported(.Working)) == .None
+    assert !b.agents[0].unseen
+    assert b.agents[0].run == .Running { mux_id: 7, activity: .Working }
+}
+
+test "a process that ends stops or fails its agent" {
+    let b: AgBoard = agt_board()
+    let _ = ag_apply(mut b, 2, .Started { mux_id: 7 })
+    let _ = ag_apply(mut b, 2, .Exited { ok: false })
+    assert b.agents[0].run == .Failed { mux_id: 7 }
+    let _ = ag_apply(mut b, 2, .Started { mux_id: 8 })
+    let _ = ag_apply(mut b, 2, .Reported(.Done))
+    let _ = ag_apply(mut b, 2, .Exited { ok: true })
+    assert b.agents[0].run == .Stopped
+    assert !b.agents[0].unseen
+    let _ = ag_apply(mut b, 2, .Started { mux_id: 9 })
+    let _ = ag_apply(mut b, 2, .Closed)
+    assert b.agents[0].run == .Stopped
+    assert ag_apply(mut b, 99, .Closed) == .None
+}
+
+test "removal keeps the agent until git succeeds" {
+    let b: AgBoard = agt_board()
+    let _ = ag_apply(mut b, 2, .RemoveStarted { mux_id: 5 })
+    assert b.agents[0].run == .Stopped
+    let _ = ag_apply(mut b, 3, .RemoveStarted { mux_id: 5 })
+    assert b.agents[1].run == .Removing { mux_id: 5 }
+    assert ag_apply(mut b, 3, .Reported(.Done)) == .None
+    assert ag_apply(mut b, 3, .Exited { ok: false }) == .None
+    assert b.agents[1].run == .Failed { mux_id: 5 }
+    let _ = ag_apply(mut b, 3, .RemoveStarted { mux_id: 6 })
+    assert ag_apply(mut b, 3, .Exited { ok: true }) == .Removed
+    assert ag_find_agent(b, 3) == .None
+    assert b.agents.len() == 2
+}
+
+test "forget refuses a live agent and a worktree that can exist" {
+    let b: AgBoard = agt_board()
+    let _ = ag_apply(mut b, 2, .Started { mux_id: 1 })
+    let _ = ag_apply(mut b, 3, .Started { mux_id: 2 })
+    assert !ag_forget_agent(mut b, 2)
+    let _ = ag_apply(mut b, 2, .Closed)
+    let _ = ag_apply(mut b, 3, .Closed)
+    assert ag_forget_agent(mut b, 2)
+    assert !ag_forget_agent(mut b, 3)
+    assert ag_forget_agent(mut b, 4)
+    assert b.agents.len() == 1
+}
+
+test "attention goes to waiting agents first and wraps" {
+    let b: AgBoard = agt_board()
+    assert ag_next_attention(AgBoard {}, .None) == .None
+    assert ag_next_attention(b, .Some(3)) == .None
+    for id in 2..5 { let _ = ag_apply(mut b, id, .Started { mux_id: id }) }
+    let _ = ag_apply(mut b, 3, .Reported(.Done))
+    assert ag_next_attention(b, .None) == .Some(3)
+    let _ = ag_apply(mut b, 2, .Reported(.Waiting))
+    assert ag_next_attention(b, .Some(4)) == .Some(2)
+    assert ag_next_attention(b, .Some(2)) == .Some(3)
+    let _ = ag_apply(mut b, 3, .Seen)
+    assert ag_next_attention(b, .Some(2)) == .Some(2)
+}
+
+test "shell words keep hostile text as text" {
+    assert ag_quote("") == "''"
+    assert ag_quote("a b") == "'a b'"
+    assert ag_quote("it's; $$(x)") == r"'it'\''s; $(x)'"
+}
+
+test "launch and remove commands" {
+    let b: AgBoard = agt_board()
+    let folder: AgLaunch = ag_launch(b, 2, "/h/it's.json", "/h/status/2") ?? fail_launch()
+    assert folder.cwd == "/src/My App"
+    assert !folder.cmd.contains("git ")
+    assert folder.cmd.ends_with(r#"export FAST_TERM_STATUS='/h/status/2'; exec claude --settings '/h/it'\''s.json' "$ft_flag" "$ft_id""#)
+    let tree: AgLaunch = ag_launch(b, 3, "/h/hooks.json", "/h/status/3") ?? fail_launch()
+    assert tree.cmd.starts_with("ft_dir='/h/worktrees/my-app-1/fix-login'; ft_branch='agent/fix-login'; ")
+    assert ag_remove_launch(b, 2) == .None
+    let gone: AgLaunch = ag_remove_launch(b, 3) ?? fail_launch()
+    assert gone.cwd == "/src/My App"
+    assert !gone.cmd.contains("--force")
+    let _ = ag_apply(mut b, 3, .Started { mux_id: 1 })
+    assert ag_launch(b, 3, "/h", "/s") == .None
+    assert ag_remove_launch(b, 3) == .None
+}
+
+priv fn fail_launch() -> AgLaunch { AgLaunch { cwd: "no launch", cmd: "" } }
+
+test "hook words parse and the hooks are valid JSON" {
+    assert ag_parse_activity("working\n") == .Some(.Working)
+    assert ag_parse_activity("idle") == .Some(.Idle)
+    assert ag_parse_activity("waiting") == .Some(.Waiting)
+    assert ag_parse_activity("done") == .Some(.Done)
+    assert ag_parse_activity("") == .None
+    assert ag_parse_activity("wor") == .None
+    let json: str = ag_hooks_json()
+    let hooks: std.json.Cursor = std.json.Cursor.new(json).field("hooks")?
+    let stop: std.json.Cursor = hooks.field("Stop")?.index(0)?.field("hooks")?.index(0)?
+    assert stop.field("command")?.as_str()? == r#"[ -z "$FAST_TERM_STATUS" ] || printf done > "$FAST_TERM_STATUS""#
+    assert hooks.field("PreToolUse")?.index(0)?.field("matcher")?.as_str()? == "^(?!(AskUserQuestion|ExitPlanMode)$$)"
+}
+
+test "a saved board comes back stopped" {
+    let b: AgBoard = agt_board()
+    b.projects[0].collapsed = true
+    b.agents[0].name = "quote \" and \\ 日本"
+    let _ = ag_apply(mut b, 3, .Started { mux_id: 1 })
+    let _ = ag_apply(mut b, 3, .Reported(.Done))
+    let back: AgBoard = ag_decode(ag_encode(b)) ?? AgBoard {}
+    let _ = ag_apply(mut b, 3, .Closed)
+    assert back == b
+    assert ag_decode(ag_encode(AgBoard {})) == .Some(AgBoard {})
+}
+
+test "decode fills optional fields and refuses damage" {
+    let small: str = r#"{"version":1,"projects":[{"id":4,"name":"p","path":"/p"}],"agents":[{"id":9,"project_id":4,"name":"a","session_id":"s"}]}"#
+    let b: AgBoard = ag_decode(small) ?? AgBoard {}
+    assert b.next_id == 10
+    assert b.agents[0].place == .ProjectFolder
+    assert !b.agents[0].launched
+    for bad in ["", "{", "[]", "null", "{\"version\":2}", "{\"next_id\":1}"] { assert ag_decode(bad) == .None }
+    assert ag_decode(small.replace("\"id\":9", "\"id\":4")) == .None
+    assert ag_decode(small.replace("\"project_id\":4", "\"project_id\":5")) == .None
+    assert ag_decode(small.replace("\"id\":9", "\"id\":18446744073709551615")) == .None
+    for cut in 0..small.len() { assert ag_decode(small[0..cut]) == .None }
+}

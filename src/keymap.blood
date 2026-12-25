@@ -43,6 +43,10 @@ priv enum BtAction {
     JumpPrevPrompt,
     JumpNextPrompt,
     ClearScrollback,
+    ToggleSidebar,
+    NewAgent,
+    /// Opens the next agent that needs the user.
+    NextAgent,
     SendText(u64),
 }
 
@@ -108,7 +112,7 @@ priv fn km_has_ascii_prefix_ci(s: str, prefix: str) -> bool {
 
 /// Single source of truth for canonical Ghostty-compatible action names, shared across
 /// `km_parse_action`, `bt_action_name`, and `bt_fmt_cli_actions`.
-priv const BT_CLI_ACTIONS: [(BtAction, str); 46] = [
+priv const BT_CLI_ACTIONS: [(BtAction, str); 49] = [
     (BtAction.Unbound, "unbind"),
     (BtAction.NewTab, "new_tab"),
     (BtAction.CloseTab, "close_tab"),
@@ -154,6 +158,9 @@ priv const BT_CLI_ACTIONS: [(BtAction, str); 46] = [
     (BtAction.JumpPrevPrompt, "jump_to_prompt:-1"),
     (BtAction.JumpNextPrompt, "jump_to_prompt:1"),
     (BtAction.ClearScrollback, "clear_screen"),
+    (BtAction.ToggleSidebar, "toggle_sidebar"),
+    (BtAction.NewAgent, "new_agent"),
+    (BtAction.NextAgent, "next_agent"),
     (BtAction.SendText(0u64), "text:..."),
 ]
 
@@ -433,6 +440,9 @@ priv fn km_default(platform: ui.terminal.HostPlatform) -> BtKeymap {
             km_set_default(mut bindings, "Cmd+Up", platform, .JumpPrevPrompt)
             km_set_default(mut bindings, "Cmd+Down", platform, .JumpNextPrompt)
             km_set_default(mut bindings, "Cmd+K", platform, .ClearScrollback)
+            km_set_default(mut bindings, "Cmd+B", platform, .ToggleSidebar)
+            km_set_default(mut bindings, "Cmd+Shift+N", platform, .NewAgent)
+            km_set_default(mut bindings, "Cmd+J", platform, .NextAgent)
         },
         .Other => {
             km_set_default(mut bindings, "Ctrl+Shift+T", platform, .NewTab)
@@ -615,6 +625,9 @@ priv fn km_action_allows_repeat(action: BtAction) -> bool {
         | .Paste
         | .ReloadConfig
         | .ClearScrollback
+        | .ToggleSidebar
+        | .NewAgent
+        | .NextAgent
         | .SendText(_) => false,
     }
 }
@@ -864,7 +877,7 @@ priv fn km_palette_entries_for(
     km: BtKeymap,
 ) -> Vec<BtPaletteEntry> {
     let bindings = km.bindings.view_of()
-    let out: Vec<BtPaletteEntry> = Vec.with_capacity(34 + BT_THEME_NAMES.len())
+    let out: Vec<BtPaletteEntry> = Vec.with_capacity(37 + BT_THEME_NAMES.len())
 
     km_push_palette_cmd(mut out, bindings, platform, "New Tab", "Tabs", .NewTab)
     km_push_palette_cmd(mut out, bindings, platform, "Close Tab", "Tabs", .CloseTab)
@@ -886,6 +899,10 @@ priv fn km_palette_entries_for(
     km_push_palette_cmd(mut out, bindings, platform, "Resize Pane Right", "Panes", .ResizeRight)
     km_push_palette_cmd(mut out, bindings, platform, "Resize Pane Up", "Panes", .ResizeUp)
     km_push_palette_cmd(mut out, bindings, platform, "Resize Pane Down", "Panes", .ResizeDown)
+
+    km_push_palette_cmd(mut out, bindings, platform, "New Agent", "Agents", .NewAgent)
+    km_push_palette_cmd(mut out, bindings, platform, "Next Agent That Needs You", "Agents", .NextAgent)
+    km_push_palette_cmd(mut out, bindings, platform, "Toggle Sidebar", "Agents", .ToggleSidebar)
 
     km_push_palette_cmd(mut out, bindings, platform, "New Window", "Window", .NewWindow)
     km_push_palette_cmd(mut out, bindings, platform, "Close Window", "Window", .CloseWindow)
