@@ -25,9 +25,9 @@ priv fn ah_publish(mut app: BtApp) needs { std.sys.Fs, std.Log } {
     if app.agent_home.len() > 0 && !agio_save(app.agent_home, app.board) {
         std.Log.log(.Warn, "fast-term", "cannot save the agent board", [.Str("path", app.agent_home)])
     }
-    for i in 0..app.wins.len() {
-        app.wins[i].model.board = app.board.clone()
-        app.wins[i].model.dirty = true
+    for win in mut app.wins {
+        win.model.board = app.board.clone()
+        win.model.dirty = true
     }
 }
 
