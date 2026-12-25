@@ -1,0 +1,67 @@
+/// Tests for `agents_io.blood` on an in-memory file system.
+namespace fast_term
+
+test "a board survives save and load" {
+    provide { std.sys.MemFs } {
+        assert agio_prepare("/h")
+        assert agio_prepare("/h")
+        assert std.sys.Fs.read_text("/h/hooks.json")? == ag_hooks_json()
+        assert agio_load("/h") == AgBoard {}
+        let b: AgBoard = AgBoard {}
+        let p: u64 = ag_add_project(mut b, "/src/app", true)
+        let _ = ag_add_agent(mut b, p, "one", true, "s", agio_worktree_root("/h"))
+        assert agio_save("/h", b)
+        assert agio_load("/h") == b
+        assert !std.sys.Fs.exists("/h/board.json.bad")?
+    }
+}
+
+test "a damaged board is kept aside" {
+    provide { std.sys.MemFs } {
+        assert agio_prepare("/h")
+        std.sys.write_text("/h/board.json", "{\"version\":")?
+        assert agio_load("/h") == AgBoard {}
+        assert std.sys.Fs.read_text("/h/board.json.bad")? == "{\"version\":"
+        assert !std.sys.Fs.exists("/h/board.json")?
+        std.sys.Fs.write("/h/board.json", [255, 254])?
+        assert agio_load("/h") == AgBoard {}
+        assert std.sys.Fs.read("/h/board.json.bad")? == [255, 254]
+    }
+}
+
+test "status words are read and cleared" {
+    provide { std.sys.MemFs } {
+        assert agio_prepare("/h")
+        assert agio_read_status("/h", 3) == .None
+        std.sys.write_text(agio_status_path("/h", 3), "")?
+        assert agio_read_status("/h", 3) == .None
+        std.sys.write_text(agio_status_path("/h", 3), "waiting")?
+        assert agio_read_status("/h", 3) == .Some(.Waiting)
+        agio_clear_status("/h", 3)
+        agio_clear_status("/h", 3)
+        assert agio_read_status("/h", 3) == .None
+    }
+}
+
+test "git folders and linked worktrees are repositories" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/.git")?
+        std.sys.Fs.make_dir_all("/plain")?
+        std.sys.Fs.make_dir_all("/linked")?
+        std.sys.write_text("/linked/.git", "gitdir: /repo/.git/worktrees/linked")?
+        assert agio_is_git("/repo")
+        assert agio_is_git("/linked")
+        assert !agio_is_git("/plain")
+        assert !agio_is_git("/missing")
+    }
+}
+
+test "session ids are version 4 UUIDs" {
+    provide { std.sys.Random.Fixed } {
+        let id: str = agio_new_session_id()
+        assert id.len() == 36
+        assert std.Uuid.parse(id)?.version() == 4
+        assert id.byte(19) == '8' || id.byte(19) == '9' || id.byte(19) == 'a' || id.byte(19) == 'b'
+    }
+}
+

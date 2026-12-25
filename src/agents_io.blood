@@ -1,8 +1,14 @@
 /// Files behind the agent board (`agio_`): saved board, hook settings and per-agent status words.
 namespace fast_term
 
+priv const AGIO_MAX_STATUS_BYTES: u64 = 64
+
 /// `$FAST_TERM_HOME`, else `~/.fast-term`. Holds `board.json`, `hooks.json`, `status/` and `worktrees/`.
-priv fn agio_home() -> Option<str> needs { std.sys.Env } { .None }
+priv fn agio_home() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("FAST_TERM_HOME") is .Some(home) { return .Some(home) }
+    let .Some(user) = std.sys.Env.var_non_empty("HOME") else { return .None }
+    .Some(std.path.join(user, ".fast-term"))
+}
 
 priv fn agio_worktree_root(home: str) -> str { std.path.join(home, "worktrees") }
 
@@ -10,21 +16,86 @@ priv fn agio_hooks_path(home: str) -> str { std.path.join(home, "hooks.json") }
 
 priv fn agio_status_path(home: str, agent_id: u64) -> str { std.path.join(home, "status/$agent_id") }
 
+priv fn agio_board_path(home: str) -> str { std.path.join(home, "board.json") }
+
+priv fn agio_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Creates the folders and writes `hooks.json`.
-priv fn agio_prepare(_home: str) -> bool needs { std.sys.Fs } { false }
+priv fn agio_prepare(home: str) -> bool needs { std.sys.Fs } {
+    let made: bool = try {
+        std.sys.Fs.make_dir_all(std.path.join(home, "status"))?
+        std.sys.Fs.make_dir_all(agio_worktree_root(home))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    made && agio_write(agio_hooks_path(home), ag_hooks_json())
+}
+
+priv fn agio_keep_bad(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.rename(path, "$path.bad")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
 
 /// A missing file is an empty board. A damaged file is kept as `board.json.bad`.
-priv fn agio_load(_home: str) -> AgBoard needs { std.sys.Fs } { AgBoard {} }
+priv fn agio_load(home: str) -> AgBoard needs { std.sys.Fs } {
+    let path: str = agio_board_path(home)
+    let board: Option<AgBoard> = try {
+        ag_decode(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .Some(AgBoard {}) } else { .None },
+        std.Malformed { .. } => .None,
+    }
+    if board is .None { let _ = agio_keep_bad(path) }
+    board ?? AgBoard {}
+}
 
 /// Writes a temporary file and renames it over `board.json`.
-priv fn agio_save(_home: str, _b: AgBoard) -> bool needs { std.sys.Fs } { false }
+priv fn agio_save(home: str, b: AgBoard) -> bool needs { std.sys.Fs } {
+    agio_write(agio_board_path(home), ag_encode(b))
+}
 
-priv fn agio_read_status(_home: str, _agent_id: u64) -> Option<AgActivity> needs { std.sys.Fs } { .None }
+priv fn agio_read_status(home: str, agent_id: u64) -> Option<AgActivity> needs { std.sys.Fs } {
+    try {
+        let raw: std.bytes.Bytes = std.sys.Fs.read_regular_bounded(agio_status_path(home, agent_id), AGIO_MAX_STATUS_BYTES)?
+        ag_parse_activity(raw.into_str_lossy())
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
 
-priv fn agio_clear_status(_home: str, _agent_id: u64) needs { std.sys.Fs } {}
+/// Without this, a new process would show the last word of the old one.
+priv fn agio_clear_status(home: str, agent_id: u64) needs { std.sys.Fs } {
+    let _ = agio_remove_file(agio_status_path(home, agent_id))
+}
+
+priv fn agio_remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
 
 /// True for a repository root or a linked worktree: `.git` exists as a folder or a file.
-priv fn agio_is_git(_path: str) -> bool needs { std.sys.Fs } { false }
+priv fn agio_is_git(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(path, ".git")) catch { std.sys.IoError { .. } => false }
+}
 
 /// A random version 4 UUID.
-priv fn agio_new_session_id() -> str needs { std.sys.Random } { "" }
+priv fn agio_new_session_id() -> str needs { std.sys.Random } {
+    let id: std.Uuid = std.Uuid.v4() catch { std.os.Errno { .. } => return "" }
+    id.text()
+}
