@@ -26,7 +26,7 @@ open ~/Applications/fast-term.app
 
 `scripts/setup.sh` downloads Blood 0.0.23, checks its SHA-256, and puts it in `.toolchain/` in this folder. It also fetches the locked Blood packages into `~/.cache/blood`. It does not change `~/.blood`, your `PATH` or your shell files.
 
-`scripts/package-mac.sh` builds the app and signs it for local use (an ad-hoc signature). The app is not notarized. Leave out `--install` to keep it in `dist/`.
+`scripts/package-mac.sh` builds the app and signs it for local use (an ad-hoc signature). The app is not notarized. If your projects or shell files are in Desktop, Documents or Downloads, macOS asks for access the first time, and the tabs stay empty until you answer. It can ask again after each new build, because an ad-hoc signature changes with the build. Leave out `--install` to keep it in `dist/`.
 
 ## Use
 

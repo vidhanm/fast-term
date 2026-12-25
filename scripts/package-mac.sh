@@ -70,6 +70,13 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key><string>$MIN_MACOS</string>
+  <key>NSAppleEventsUsageDescription</key><string>A shell or an agent in a tab wants to control other apps.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>A shell or an agent in a tab wants to read the Desktop folder.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>A shell or an agent in a tab wants to read the Documents folder.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>A shell or an agent in a tab wants to read the Downloads folder.</string>
+  <key>NSMicrophoneUsageDescription</key><string>A shell or an agent in a tab wants to use the microphone.</string>
+  <key>NSNetworkVolumesUsageDescription</key><string>A shell or an agent in a tab wants to read network volumes.</string>
+  <key>NSRemovableVolumesUsageDescription</key><string>A shell or an agent in a tab wants to read removable volumes.</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
