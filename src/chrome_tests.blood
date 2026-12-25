@@ -11,6 +11,7 @@ priv fn cht_model() -> BtWinModel {
         overlay: .None, palette_entries: Vec.new<BtPaletteEntry>(), palette_filtered: Vec.new<u64>(),
         config_error: "", config_warn_count: 0, config_path: "", has_ghostty: false,
         toast: "", bell_flash: false, native_title: "", dirty: false, pending_msgs: Vec.new<BtMsg>(),
+        sidebar_open: false,
     }
 }
 
@@ -583,7 +584,7 @@ test "OSC 9;4 progress and OSC 22 pointer shape helpers and tab progress renderi
         scene.prefer(.Instant)
         let shell = ui.Window.headless(.Dark)
         let _ = scene.step_with(m1, mut shell, text, bt_draw_window)
-        let top_prog_id = main_id.child("bt_ws_stack").child("bt_top_prog")
+        let top_prog_id = main_id.child("bt_body").child("bt_ws_stack").child("bt_top_prog")
         let .Some(top_prog) = scene.rect_of(top_prog_id) else { assert false; return }
         let .Some(top_fill) = scene.rect_of(top_prog_id.child("fill")) else { assert false; return }
         assert top_prog.h == PROGRESS_BAR_HEIGHT_PT
@@ -979,7 +980,7 @@ test "a translucent split paints the ground on both sides when both of its nodes
     assert ly_split(mut m.ws, .Horizontal) is .Some(_)
     m.ws.tabs[0].nodes.truncate(1)
     let .Split { id, .. } = m.ws.tabs[0].nodes[0] else { assert false; return }
-    let split_id = ui.key("bt_root").child("bt_main").child("bt_ws_stack").index(ly_split_raw(id) + CH_SPLIT_KEY_OFFSET)
+    let split_id = ui.key("bt_root").child("bt_main").child("bt_body").child("bt_ws_stack").index(ly_split_raw(id) + CH_SPLIT_KEY_OFFSET)
     let scene = ui.Scene.open<BtMsg>(128u64, m.win_w, m.win_h)
     defer scene.close()
     scene.prefer(.Instant)
